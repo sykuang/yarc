@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { release } from 'node:os'
 import {
   activeTabId,
@@ -14,9 +14,11 @@ import {
   overlay,
   overlayKind,
   pressInActiveTab,
+  restart,
   sidebar,
   space,
   state,
+  toasts,
   useApp
 } from './app'
 
@@ -41,6 +43,9 @@ async function moveWindowOffThePointer(): Promise<void> {
   })
   await expect.poll(async () => (await state()).layout.content.height, { message: 'the window has moved' }).toBeLessThan(height)
 }
+
+const onlyNewWindowLeft = async () =>
+  (await state()).windows.length === 1 && (await app.evaluate(() => (globalThis as any).arcBrowser.wins.length)) === 1 && app.windows().filter((page) => page.url().includes('index.html')).length === 1
 
 async function revealHiddenSidebar(): Promise<void> {
   await dispatch({ type: 'settings', patch: { sidebarVisible: false } })
@@ -122,6 +127,61 @@ test('on Windows and Linux, a toolbar shares the strip with the native window bu
   await chooseFromCapturedMenu('appMenu', 'Settings…')
 
   await expect.poll(overlayKind).toBe('settings')
+})
+
+test('on Windows and Linux, the address can move to the sidebar: the strip across the top goes, the page keeps its tab, and a title bar YARC draws drops down from the top edge, or stays when locked', async () => {
+  test.skip(process.platform === 'darwin', 'Windows and Linux only: on macOS the address is always in the sidebar')
+  const tab = await openTab('/address-in-sidebar')
+
+  await dispatch({ type: 'settings', patch: { addressInSidebar: true } })
+  await expect.poll(async () => (await state()).layout.content.y, 'the page reaches up to the top').toBe(8)
+  await expect.poll(onlyNewWindowLeft, 'the window was opened again in its place, not beside it').toBe(true)
+  expect(await activeTabId()).toBe(tab)
+  const ui = await sidebar()
+  await expect.poll(() => ui.evaluate(() => (navigator as any).windowControlsOverlay?.visible ?? false), 'no native window buttons').toBe(false)
+  await expect(ui.locator('.toolbar')).toHaveCount(0)
+  await expect(ui.locator('.sidebar .urlbar')).toBeVisible()
+  await expect(ui.locator('.sidebar .topbar')).toHaveCSS('-webkit-app-region', 'drag')
+  await expect(ui.locator('.sidebar .topbar').getByRole('button', { name: 'Menu', exact: true })).toBeVisible()
+
+  await moveWindowOffThePointer()
+  await ui.locator('.title-bar-edge').hover()
+  await expect.poll(overlayKind, 'the top edge brings down the title bar').toBe('title-bar')
+  await expect((await overlay()).locator('.title-bar')).toHaveCSS('-webkit-app-region', 'drag')
+  await expect((await overlay()).locator('.title-bar')).toContainText((await state()).live[tab].title)
+  // Linux CI's Xvfb has no window manager to maximize or minimize a window, so the window's own calls are recorded instead.
+  await app.evaluate(() => {
+    const win = (globalThis as any).arcBrowser.window.win
+    const pressed: string[] = ((globalThis as any).pressedWindowButtons = [])
+    for (const call of ['minimize', 'maximize', 'unmaximize', 'close']) win[call] = () => pressed.push(call)
+  })
+  const bar = await overlay()
+  await bar.getByRole('button', { name: 'Maximize', exact: true }).click()
+  await bar.getByRole('button', { name: 'Minimize', exact: true }).click()
+  await bar.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect.poll(() => app.evaluate(() => (globalThis as any).pressedWindowButtons)).toEqual(['maximize', 'minimize', 'close'])
+  await app.evaluate(() => {
+    const win = (globalThis as any).arcBrowser.window.win
+    for (const call of ['minimize', 'maximize', 'unmaximize', 'close']) delete win[call]
+  })
+
+  await ui.locator('.title-bar-edge').hover()
+  await expect.poll(overlayKind).toBe('title-bar')
+  await (await overlay()).getByRole('button', { name: 'Keep the title bar shown' }).click()
+  await expect.poll(async () => (await state()).layout.content.y, 'locked, the title bar has its own place above the page').toBe(32)
+  await expect.poll(overlayKind).toBe('none')
+  await expect(ui.locator('.title-bar.locked')).toHaveCSS('-webkit-app-region', 'drag')
+  await ui.getByRole('button', { name: 'Hide the title bar until the pointer reaches the top' }).click()
+  await expect.poll(async () => (await state()).layout.content.y, 'unlocked, the page reaches up to the top again').toBe(8)
+  await pressInActiveTab('S', ['control', 'shift'])
+  await expect.poll(async () => (await state()).layout.content.y, 'Ctrl+Shift+S locks it').toBe(32)
+  await pressInActiveTab('S', ['control', 'shift'])
+  await expect.poll(async () => (await state()).layout.content.y, 'and unlocks it').toBe(8)
+
+  await dispatch({ type: 'settings', patch: { addressInSidebar: false } })
+  await expect.poll(async () => (await state()).layout.content.y, 'the strip is back').toBe(32)
+  await expect.poll(onlyNewWindowLeft).toBe(true)
+  await expect.poll(async () => (await sidebar()).evaluate(() => (navigator as any).windowControlsOverlay?.visible), 'the native buttons are back').toBe(true)
 })
 
 test('on macOS, pages start just below the top of the window, with no Windows-style window buttons and no menu button, as the menu bar has the menus', async () => {
@@ -275,7 +335,7 @@ test('a peeking sidebar stays out while the pointer is near it, slides back once
   await moveIn('page', 10)
   // Main sees a mouse move before the page does.
   await expect.poll(() => inActiveTab('moves')).toBeGreaterThan(0)
-  expect(await app.evaluate(() => (globalThis as any).arcBrowser.cur.sidebarRevealHide)).toBeUndefined()
+  expect(await app.evaluate(() => (globalThis as any).arcBrowser.cur.hideOnLeave)).toBeUndefined()
   expect(await overlayKind()).toBe('sidebar')
 
   await moveIn('page', 600)
@@ -380,4 +440,190 @@ test("right-clicking a tab in the sidebar shows the tab's menu, not the sidebar'
   const menus = await shownMenus()
   expect(menus).toHaveLength(1)
   expect(menus[0]).not.toContain('New Space…')
+})
+
+test('Reduce motion in Settings turns off animations across the main window, overlay, toasts and incognito, pauses the start sea and survives a restart', async () => {
+  const durationSeconds = (page: Awaited<ReturnType<typeof sidebar>>, selector: string) =>
+    page.locator(selector).first().evaluate((element) => Number.parseFloat(getComputedStyle(element).animationDuration))
+  const hasReduceMotion = (page: Awaited<ReturnType<typeof sidebar>>) => page.evaluate(() => document.documentElement.hasAttribute('data-reduce-motion'))
+
+  await app.evaluate(() => (globalThis as any).arcBrowser.window.win.focus())
+  const mainSidebar = await sidebar()
+  await expect.poll(async () => (await state()).seaMoving).toBe(true)
+  await expect(mainSidebar.locator('.sea[data-moving]')).toHaveCount(1)
+
+  await dispatch({ type: 'overlay', mode: { kind: 'settings', section: 'general' } })
+  const settings = await overlay()
+  const toggle = settings.getByRole('switch', { name: 'Reduce motion' })
+  await expect(toggle).not.toBeChecked()
+
+  await toggle.click()
+
+  await expect.poll(async () => (await state()).settings.reduceMotion).toBe(true)
+  await expect.poll(async () => (await state()).seaMoving).toBe(false)
+  await expect(mainSidebar.locator('.sea[data-moving]')).toHaveCount(0)
+  await expect.poll(() => hasReduceMotion(mainSidebar)).toBe(true)
+  await expect.poll(() => hasReduceMotion(settings)).toBe(true)
+
+  await app.evaluate(() => (globalThis as any).arcBrowser.toast('Instant toast'))
+  const toastPage = await toasts()
+  await expect(toastPage.locator('.toast', { hasText: 'Instant toast' })).toBeVisible()
+  expect(await hasReduceMotion(toastPage)).toBe(true)
+  expect(await durationSeconds(toastPage, '.toast')).toBeLessThan(0.001)
+
+  await app.evaluate(() => {
+    const downloads = (globalThis as any).arcBrowser.downloads
+    downloads.items.push({ id: 'dl-indeterminate', filename: 'stream.bin', path: '/tmp/stream.bin', url: 'https://example.com/stream.bin', state: 'progressing', received: 512, total: 0, startedAt: Date.now() })
+    ;(globalThis as any).arcBrowser.emitSoon()
+  })
+  await dispatch({ type: 'overlay', mode: { kind: 'library', tab: 'downloads' } })
+  const library = await overlay()
+  const indeterminateBar = library.locator('.progress.indeterminate > span')
+  await expect(indeterminateBar).toBeVisible()
+  expect(await indeterminateBar.evaluate((element) => getComputedStyle(element).animationIterationCount)).toBe('infinite')
+  expect(await durationSeconds(library, '.progress.indeterminate > span')).toBeGreaterThan(0.5)
+  await app.evaluate(() => {
+    const downloads = (globalThis as any).arcBrowser.downloads
+    downloads.items = downloads.items.filter((item: { id: string }) => item.id !== 'dl-indeterminate')
+    ;(globalThis as any).arcBrowser.emitSoon()
+  })
+
+  await closeOverlay()
+  await dispatch({ type: 'settings', patch: { sidebarVisible: false } })
+  await revealHiddenSidebar()
+  const floating = await overlay()
+  await expect(floating.locator('.sidebar.floating')).toBeVisible()
+  expect(await durationSeconds(floating, '.sidebar.floating')).toBeLessThan(0.001)
+
+  const openSidebars = () => app.windows().filter((page) => page.url().includes('index.html'))
+  await app.evaluate(() => {
+    ;(globalThis as any).incognitoReduceMotion = (globalThis as any).arcBrowser.openIncognito()
+  })
+  await expect.poll(() => openSidebars().length).toBe(2)
+  const incognitoSidebar = openSidebars().find((page) => page !== mainSidebar)!
+  await expect.poll(() => hasReduceMotion(incognitoSidebar)).toBe(true)
+
+  await app.evaluate(() => (globalThis as any).incognitoReduceMotion.dispatch({ type: 'settings', patch: { reduceMotion: false } }))
+  await expect.poll(async () => (await state()).settings.reduceMotion).toBe(false)
+  await expect.poll(() => hasReduceMotion(mainSidebar)).toBe(false)
+  await expect.poll(() => hasReduceMotion(incognitoSidebar)).toBe(false)
+  await app.evaluate(() => (globalThis as any).incognitoReduceMotion.window.win.close())
+  await expect.poll(() => openSidebars().length).toBe(1)
+
+  await dispatch({ type: 'settings', patch: { reduceMotion: true } })
+  await expect.poll(async () => (await state()).settings.reduceMotion).toBe(true)
+  await restart()
+  expect((await state()).settings.reduceMotion).toBe(true)
+  await expect.poll(async () => hasReduceMotion(await sidebar())).toBe(true)
+
+  await dispatch({ type: 'overlay', mode: { kind: 'settings', section: 'general' } })
+  const reopened = await overlay()
+  await reopened.getByRole('switch', { name: 'Reduce motion' }).click()
+  await expect.poll(async () => (await state()).settings.reduceMotion).toBe(false)
+  await expect.poll(async () => hasReduceMotion(await sidebar())).toBe(false)
+  await expect.poll(() => hasReduceMotion(reopened)).toBe(false)
+  await app.evaluate(() => (globalThis as any).arcBrowser.toast('Normal toast'))
+  const normalToastPage = await toasts()
+  await normalToastPage.emulateMedia({ reducedMotion: 'no-preference' })
+  await expect(normalToastPage.locator('.toast', { hasText: 'Normal toast' })).toBeVisible()
+  expect(await durationSeconds(normalToastPage, '.toast')).toBeGreaterThan(0.05)
+})
+
+/** Windows and Linux keep the puzzle button in the toolbar unless the address is in the sidebar. */
+async function peekingSidebarWithPuzzleButton(): Promise<Page> {
+  if (process.platform !== 'darwin') {
+    await dispatch({ type: 'settings', patch: { addressInSidebar: true } })
+    await expect.poll(onlyNewWindowLeft, 'the window was opened again for the address in the sidebar').toBe(true)
+    // The old window's overlay page can still be listed for a moment, and overlay() would return it.
+    await expect.poll(() => app.windows().filter((page) => page.url().includes('overlay.html')).length).toBeLessThanOrEqual(1)
+  }
+  await moveWindowOffThePointer()
+  await revealHiddenSidebar()
+  const floating = await overlay()
+  await expect(floating.locator('.sidebar.floating')).toBeVisible()
+  return floating
+}
+
+async function openExtensionsList(floating: Page): Promise<void> {
+  await floating.getByRole('button', { name: 'Extensions', exact: true }).click()
+  await expect.poll(overlayKind).toBe('extensions')
+  await expect(floating.locator('.popover')).toBeVisible()
+}
+
+const overlayBounds = () => app.evaluate(() => (globalThis as any).arcBrowser.window.overlay.getBounds())
+
+test('the extensions list opens over the peeking sidebar without redrawing it, and Escape or a click beside it leaves the sidebar out and the page with the keyboard', async () => {
+  await openTab('/keyboard-after-list')
+  const floating = await peekingSidebarWithPuzzleButton()
+  await floating.evaluate(() => ((document.querySelector('.sidebar.floating') as any).drawnBeforeTheList = true))
+
+  await openExtensionsList(floating)
+  expect(await floating.evaluate(() => (document.querySelector('.sidebar.floating') as any)?.drawnBeforeTheList), 'the same sidebar, not a new one sliding in').toBe(true)
+
+  const focused = () =>
+    app.evaluate(() => {
+      const browser = (globalThis as any).arcBrowser
+      return { page: browser.activeTab().wc.isFocused(), overlay: browser.window.overlay.webContents.isFocused() }
+    })
+  await app.evaluate(() => (globalThis as any).arcBrowser.window.overlay.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' }))
+  await expect.poll(overlayKind, 'Escape').toBe('sidebar')
+  await expect(floating.locator('.sidebar.floating')).toBeVisible()
+  await expect.poll(focused).toEqual({ page: true, overlay: false })
+
+  await openExtensionsList(floating)
+  await closeOverlay()
+  expect(await overlayKind(), 'a click beside the list').toBe('sidebar')
+  await expect.poll(focused).toEqual({ page: true, overlay: false })
+})
+
+test('on Windows and Linux, the toolbar’s puzzle button clicked while the sidebar peeks opens the list across the window, under the button', async () => {
+  test.skip(process.platform === 'darwin', 'Windows and Linux only: on macOS the puzzle button is always in the sidebar')
+  await moveWindowOffThePointer()
+  await revealHiddenSidebar()
+  await expect.poll(overlayKind).toBe('sidebar')
+  await (await sidebar()).locator('.toolbar').getByRole('button', { name: 'Extensions', exact: true }).click()
+  await expect.poll(overlayKind).toBe('extensions')
+  const { width } = await app.evaluate(() => (globalThis as any).arcBrowser.window.size())
+  expect(await overlayBounds()).toEqual({ x: 0, y: 0, width, height: expect.any(Number) })
+})
+
+for (const sidebarRight of [false, true]) {
+  test(`the extensions list opens inside the narrowest peeking sidebar on the ${sidebarRight ? 'right' : 'left'}, which keeps its place and size, below the top bar`, async () => {
+    await dispatch({ type: 'settings', patch: { sidebarRight, sidebarWidth: 200 } })
+    const floating = await peekingSidebarWithPuzzleButton()
+    const strip = await overlayBounds()
+
+    await openExtensionsList(floating)
+    expect(await overlayBounds()).toEqual(strip)
+    const fits = await floating.evaluate(() => {
+      const box = document.querySelector('.popover')!.getBoundingClientRect()
+      return box.left >= 0 && box.right <= innerWidth
+    })
+    expect(fits, 'the list fits inside the sidebar').toBe(true)
+  })
+}
+
+test('moving the pointer over the page puts the extensions list away with the peeking sidebar', async () => {
+  await openTab('/list-away')
+  await openExtensionsList(await peekingSidebarWithPuzzleButton())
+  await app.evaluate(() => (globalThis as any).arcBrowser.activeTab().wc.sendInputEvent({ type: 'mouseMove', x: 600, y: 200 }))
+  await expect.poll(overlayKind).toBe('none')
+})
+
+test('showing the sidebar while the extensions list is open over the peeking one closes both', async () => {
+  await openExtensionsList(await peekingSidebarWithPuzzleButton())
+  await dispatch({ type: 'toggleSidebar' })
+  expect(await sidebarShown()).toBe(true)
+  await expect.poll(overlayKind).toBe('none')
+})
+
+test('hovering anywhere in the sidebar reveals the Clear button', async () => {
+  await openTab('/one')
+  const ui = await sidebar()
+  const clearButton = ui.getByRole('button', { name: /Clear/ })
+
+  await ui.mouse.move(600, 300)
+  await expect(clearButton).toHaveCSS('opacity', '0')
+  await ui.locator('.space-name').hover()
+  await expect(clearButton).toHaveCSS('opacity', '1')
 })

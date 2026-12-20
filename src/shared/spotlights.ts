@@ -12,10 +12,39 @@ export interface Spotlight {
   title: string
   text: string
   actions?: SpotlightAction[]
+  /** About something Windows and Linux have and the Mac always had or never will. */
+  notOnMac?: boolean
 }
 
 /** Newest first. */
 export const SPOTLIGHTS: Spotlight[] = [
+  {
+    id: 'extension-side-panel',
+    title: 'Extensions beside the page',
+    text:
+      'Extensions with a side panel now open it beside the page. ' +
+      'Drag its left edge to resize it, or close it from its header.',
+    actions: [{ label: 'Extensions', command: 'extensions' }]
+  },
+  {
+    id: 'ai-hints',
+    title: 'Know when a site is written by AI',
+    text:
+      'Land on a site that is on a public list of AI content farms and a notice drops from the top of the page; its tab keeps a small AI badge. ' +
+      'Point at Says who? to see whose list it is, or switch the notice off for a site you read anyway. The list is downloaded once a day and checked on this computer: ' +
+      'nothing about what you visit is sent anywhere. Turn it off in Settings.',
+    actions: [{ label: 'Settings', command: 'settings' }]
+  },
+  {
+    id: 'address-in-sidebar',
+    title: 'The address in the sidebar is back',
+    text:
+      'Missed it at the top of the sidebar? It’s back, now as an option: turn on Address in the sidebar and the bar across the top goes, ' +
+      'so pages reach the top of the window. Move the pointer to the top edge and a title bar drops down to drag the window or minimize, ' +
+      'maximize and close it. Pin it, or press Ctrl+Shift+S, to keep it there.',
+    actions: [{ label: 'Settings', command: 'settings' }],
+    notOnMac: true
+  },
   {
     id: 'sea',
     title: 'The Sea, and a start page',
@@ -114,6 +143,9 @@ export const SPOTLIGHTS: Spotlight[] = [
 ]
 
 export const RECENT_SPOTLIGHTS = 3
+
+/** What this computer's What's New can show. */
+export const spotlightsFor = (platform: string, catalogue = SPOTLIGHTS): Spotlight[] => catalogue.filter((feature) => !(feature.notOnMac && platform === 'darwin'))
 
 export function unseenSpotlights(catalogue: Spotlight[], seen: readonly string[] | undefined): string[] {
   return catalogue.filter((s) => !seen?.includes(s.id)).map((s) => s.id)

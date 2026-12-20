@@ -2,6 +2,7 @@ import { app, safeStorage, session, type OnBeforeSendHeadersListenerDetails, typ
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './atomic-file'
+import { externalSchemeAllowed } from './external-link-info'
 import { History } from './history'
 import { bendPages } from './page-bends'
 import { PermissionQueue, type MediaType } from './permission-queue'
@@ -10,7 +11,7 @@ import { SiteDecisions } from './site-permissions'
 import { swipeToNavigate } from './swipe-nav'
 import { servePractice } from './ui-origin'
 import { CHROME_IDENTITY_URLS, clientHintsFor, userAgentFor } from './useragent'
-import { PERMISSION_KEYS, permissionOrigin } from '../../shared/permissions'
+import { externalSchemeOf, PERMISSION_KEYS, permissionOrigin } from '../../shared/permissions'
 import type { ID } from '../../shared/types'
 import { originOf } from '../../shared/url'
 
@@ -21,8 +22,9 @@ export interface ProfileRuntime {
 }
 
 /** display-capture: a page can only ask after a click, and the screen picker it opens is the user's consent (share-picker.ts). */
-const AUTO_GRANT = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock', 'speaker-selection', 'display-capture'])
+const AUTO_GRANT = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock', 'speaker-selection', 'display-capture', 'screen-wake-lock'])
 const PROMPT = new Set(['media', 'geolocation', 'notifications', 'midi', 'midiSysex', 'clipboard-read', 'idle-detection', 'hid', 'serial', 'usb', 'window-management'])
+const MEDIA_VETO_MS = 60 * 60_000
 
 /** Reported "granted" until blocked: Electron's check can't say "ask", and Meet reads "denied" as blocked and never requests. */
 const ASK_ON_REQUEST = new Set(['media'])
@@ -43,6 +45,7 @@ export class Profiles {
   readonly permissionQueue: PermissionQueue
   private siteDecisions = new Map<ID, SiteDecisions>()
   private watched = new WeakSet<WebContents>()
+  private activeMediaPages = new Map<number, number>()
   private sessionCookies = new Map<ID, SessionCookies>()
   private spellChecked = new WeakSet<Session>()
   /** Opened on their own too: history sync reads every profile's history without starting its session. */
@@ -93,7 +96,11 @@ export class Profiles {
   /** False for a setting the settings page can't make. */
   setSitePermission(profileId: ID, origin: string, key: string, setting: 'allow' | 'block' | 'reset'): boolean {
     if (typeof origin !== 'string' || typeof key !== 'string') return false
-    const settable = permissionOrigin(origin) === origin && (PERMISSION_KEYS as readonly string[]).includes(key) && ['allow', 'block'].includes(setting)
+    const externalScheme = externalSchemeOf(key)
+    const validKey = externalScheme
+      ? externalSchemeAllowed(externalScheme) && origin.startsWith('https://')
+      : (PERMISSION_KEYS as readonly string[]).includes(key)
+    const settable = permissionOrigin(origin) === origin && validKey && ['allow', 'block'].includes(setting)
     if (setting !== 'reset' && !settable) return false
     const decisions = this.decisions(profileId)
     if (setting === 'reset') decisions.reset(origin, key)
@@ -215,6 +222,20 @@ export class Profiles {
     rmSync(file, { force: true })
   }
 
+  hasActiveMediaGrant(wcId: number, now = Date.now()): boolean {
+    const grantedAt = this.activeMediaPages.get(wcId)
+    return grantedAt !== undefined && now - grantedAt < MEDIA_VETO_MS
+  }
+
+  renewMediaGrant(wcId: number, now = Date.now()): void {
+    if (this.activeMediaPages.has(wcId)) this.activeMediaPages.set(wcId, now)
+  }
+
+  markCapturing(wc: WebContents): void {
+    this.activeMediaPages.set(wc.id, Date.now())
+    this.cancelRequestsOnLeave(wc)
+  }
+
   closeAll(): void {
     for (const history of this.histories.values()) history.close()
     for (const kept of this.sessionCookies.values()) kept.save()
@@ -241,7 +262,11 @@ export class Profiles {
       const requested = (details as { mediaTypes?: string[] }).mediaTypes ?? []
       const mediaTypes = requested.filter((t): t is MediaType => t === 'video' || t === 'audio')
       this.cancelRequestsOnLeave(wc)
-      this.permissionQueue.request({ profileId, wcId: wc.id, origin: top, permission, mediaTypes: permission === 'media' ? mediaTypes : undefined }, callback)
+      const done = (allowed: boolean) => {
+        if (allowed && permission === 'media') this.markCapturing(wc)
+        callback(allowed)
+      }
+      this.permissionQueue.request({ profileId, wcId: wc.id, origin: top, permission, mediaTypes: permission === 'media' ? mediaTypes : undefined }, done)
     })
   }
 
@@ -252,7 +277,11 @@ export class Profiles {
     wc.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) this.permissionQueue.cancel(id)
     })
-    wc.once('destroyed', () => this.permissionQueue.cancel(id))
+    wc.on('did-navigate', () => this.activeMediaPages.delete(id))
+    wc.once('destroyed', () => {
+      this.activeMediaPages.delete(id)
+      this.permissionQueue.cancel(id)
+    })
   }
 }
 
@@ -264,7 +293,8 @@ export function listenBeforeSendHeaders(ses: Session, extensions?: HeaderRewrite
   ses.webRequest.onBeforeSendHeaders({ urls }, (details, callback) => {
     // Chrome sends its client hints before its other headers.
     const hints = clientHintsFor(details.url, process.versions.chrome, process.platform)
-    const headers = { ...hints, ...details.requestHeaders, 'User-Agent': userAgentFor(details.url, app.userAgentFallback) }
+    const agent = details.resourceType === 'mainFrame' ? details.webContents?.getUserAgent() : details.requestHeaders['User-Agent']
+    const headers = { ...hints, ...details.requestHeaders, 'User-Agent': userAgentFor(details.url, ses.getUserAgent(), agent) }
     callback({ requestHeaders: extensions?.(details, headers) ?? headers })
   })
 }

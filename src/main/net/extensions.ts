@@ -1,4 +1,4 @@
-import { MenuItem, session, type BaseWindow, type ContextMenuParams, type Extension, type Menu, type Point, type Rectangle, type Session, type WebContents } from 'electron'
+import { BrowserWindow, MenuItem, session, type BaseWindow, type ContextMenuParams, type Extension, type Menu, type Point, type Rectangle, type Session, type View, type WebContents } from 'electron'
 import { ElectronChromeExtensions } from 'electron-chrome-extensions'
 import { installChromeWebStore, uninstallExtension, updateExtensions } from 'electron-chrome-web-store'
 import { readdirSync } from 'node:fs'
@@ -6,11 +6,16 @@ import { join } from 'node:path'
 import type { ID } from '../../shared/types'
 import type { Browser } from '../browser'
 import { NetRules } from './declarative-net-request'
+import { ExtensionApis } from './extension-apis'
+import { ExtensionCaptureTab } from './extension-capture-tab'
 import { ExtensionGrants, type Grant } from './extension-grants'
+import { ExtensionSidePanels, type ExtensionSidePanelHost, type VisibleSidePanel } from './extension-side-panel'
+import { isInside, UnpackedFolders, unpackedProblem } from './unpacked-extensions'
 import { logInfo } from '../core/log'
 import { perf } from '../core/perf'
 import { listenBeforeSendHeaders, type ProfileRuntime } from '../core/profiles'
 import type { LiveTab } from '../core/tab'
+import { uiOrigin } from '../core/ui-origin'
 
 const UPDATE_EVERY = 5 * 3600_000
 const BACKGROUNDS_SETTLED_AFTER = 10_000
@@ -20,6 +25,7 @@ type LibraryInternals = { api?: { permissions?: { permissionMap?: Map<string, Gr
 /** The library's PopupView, which it doesn't export. */
 type Popup = { parent?: BaseWindow; on(event: 'will-move', listener: (position: Point) => void): void }
 type ActionMenu = { menu: Menu; extensionId: string; anchorRect: Rectangle; sender?: WebContents }
+type ActionClick = { extensionId: string; tab: WebContents; sender?: WebContents; handle: () => void }
 
 interface ProfileExtensions {
   library: ElectronChromeExtensions
@@ -27,6 +33,8 @@ interface ProfileExtensions {
   folder: string
   grants: ExtensionGrants
   rules: NetRules
+  sidePanels: ExtensionSidePanels
+  unpacked: UnpackedFolders
 }
 
 export class Extensions {
@@ -50,6 +58,7 @@ export class Extensions {
       b.store.save()
     }
     const grants = new ExtensionGrants(join(b.profiles.dir(rt.id), 'extension-permissions.json'))
+    const unpacked = new UnpackedFolders(join(b.profiles.dir(rt.id), 'unpacked-extensions.json'))
     const rules = new NetRules(
       rt.session,
       join(b.profiles.dir(rt.id), 'Extension Rules'),
@@ -57,10 +66,23 @@ export class Extensions {
       () => b.adblock.refresh(rt.session),
       (id) => grants.get(id)?.origins ?? []
     )
+    const apis = new ExtensionApis(rt.session, {
+      granted: (id) => grants.get(id),
+      shortcuts: () => b.state.settings.shortcuts
+    })
+    const sidePanelHost = this.sidePanelHost(rt.id)
+    const sidePanels = new ExtensionSidePanels(apis, sidePanelHost, join(b.profiles.dir(rt.id), 'extension-side-panel.json'))
+    const captureTab = new ExtensionCaptureTab(apis, {
+      activeTabInWindow: (windowId) => this.activeTabInWindow(rt.id, windowId),
+      granted: (id) => grants.get(id)
+    })
     // Before the library's preload, which freezes `chrome`.
     const dnrPreload = join(__dirname, '../preload/extension-dnr.js')
     rt.session.registerPreloadScript({ id: 'yarc-dnr', type: 'frame', filePath: dnrPreload })
     rt.session.registerPreloadScript({ id: 'yarc-dnr-sw', type: 'service-worker', filePath: dnrPreload })
+    const apisPreload = join(__dirname, '../preload/extension-apis.js')
+    rt.session.registerPreloadScript({ id: 'yarc-ext-apis', type: 'frame', filePath: apisPreload })
+    rt.session.registerPreloadScript({ id: 'yarc-ext-apis-sw', type: 'service-worker', filePath: apisPreload })
     const ext = new ElectronChromeExtensions({
       session: rt.session,
       createTab: async (details) => {
@@ -94,6 +116,14 @@ export class Extensions {
     // After the library's own listener, which resets an extension's grants to its manifest.
     const granted = (ext as unknown as LibraryInternals).api?.permissions?.permissionMap
     rt.session.extensions.on('extension-loaded', (_e, extension) => grants.restore(granted?.get(extension.id), extension.id))
+    ext.on('browser-action-clicked', ({ extensionId, tab, sender, handle }: ActionClick) => {
+      if (!sender || sender.isDestroyed() || !sender.getURL().startsWith(`${uiOrigin()}/`)) return
+      const clickedWindowId = b.windowOf(sender)?.win.id
+      if (tab === this.activeTabInWindow(rt.id, clickedWindowId)) captureTab.grantActiveTab(extensionId, tab)
+      const targetWindowId = clickedWindowId ?? sidePanelHost.tabForId(tab.id)?.windowId
+      const targetTabId = clickedWindowId !== undefined ? sidePanelHost.activeTabIdInWindow(clickedWindowId) : tab.id
+      if (sidePanels.handleActionClick(extensionId, targetTabId, targetWindowId)) handle()
+    })
     ext.on('browser-action-popup-created', (popup: Popup) => {
       const origin = popup.parent && b.sidebarOrigin(popup.parent)
       // The library places the popup from the anchor plus the window's origin; the position it emits is the one it then applies.
@@ -107,7 +137,7 @@ export class Extensions {
       const origin = b.sidebarOrigin(clickedWindow.win) ?? { x: 0, y: 0 }
       menu.popup({ window: clickedWindow.win, x: Math.floor(anchorRect.x + origin.x), y: Math.floor(anchorRect.y + anchorRect.height + origin.y) })
     })
-    this.byProfile.set(rt.id, { library: ext, session: rt.session, folder, grants, rules })
+    this.byProfile.set(rt.id, { library: ext, session: rt.session, folder, grants, rules, sidePanels, unpacked })
     // After the library's preload (registered above), so `chrome` already has its APIs to copy.
     const filePath = join(__dirname, '../preload/extension-browser.js')
     rt.session.registerPreloadScript({ id: 'yarc-browser-namespace', type: 'frame', filePath })
@@ -117,12 +147,19 @@ export class Extensions {
       b.extensionList[rt.id] = rt.session.extensions
         .getAllExtensions()
         .filter((extension) => extension.id !== unloadedId)
-        .map((extension) => ({ id: extension.id, name: extension.name, optionsUrl: optionsUrl(extension) }))
+        .map((extension) => ({ id: extension.id, name: extension.name, optionsUrl: optionsUrl(extension), unpacked: unpacked.has(extension.path) || undefined }))
       b.emitSoon()
     }
-    rt.session.extensions.on('extension-loaded', () => refresh())
-    // Electron still lists an extension while it emits extension-unloaded for it.
-    rt.session.extensions.on('extension-unloaded', (_event, unloaded) => refresh(unloaded.id))
+    rt.session.extensions.on('extension-loaded', (_event, loaded) => {
+      sidePanels.registerExtension(loaded)
+      refresh()
+    })
+    // Electron still lists an extension while it emits extension-unloaded for it; updates/reloads also fire this, so keep persisted panel behavior until remove().
+    rt.session.extensions.on('extension-unloaded', (_event, unloaded) => {
+      sidePanels.unloadExtension(unloaded.id)
+      captureTab.revokeExtension(unloaded.id)
+      refresh(unloaded.id)
+    })
     try {
       await installChromeWebStore({
         session: rt.session,
@@ -133,6 +170,7 @@ export class Extensions {
     } catch (err) {
       console.error('[extensions] web store setup failed', err)
     }
+    await this.loadSavedUnpacked(rt.session, unpacked)
     refresh()
     if (perf) setTimeout(() => void this.reportBackgrounds(rt.session), BACKGROUNDS_SETTLED_AFTER)
     const update = () => updateExtensions(rt.session).catch((err: unknown) => console.warn('[extensions] update failed', err))
@@ -153,11 +191,55 @@ export class Extensions {
     }
   }
 
+  private async loadSavedUnpacked(profileSession: Session, unpacked: UnpackedFolders): Promise<void> {
+    for (const unpackedFolder of [...unpacked.list()]) {
+      // Its manifest may have changed since it was loaded from Settings.
+      const problem = await unpackedProblem(unpackedFolder)
+      // Settings may have loaded or removed it while the manifest was read.
+      if (!unpacked.has(unpackedFolder) || profileSession.extensions.getAllExtensions().some((extension) => extension.path === unpackedFolder)) continue
+      if (problem) console.warn(`[extensions] an unpacked extension isn’t loaded: ${problem}`)
+      else await profileSession.extensions.loadExtension(unpackedFolder).catch((err: unknown) => console.warn('[extensions] could not load an unpacked extension', err))
+    }
+  }
+
+  async loadUnpacked(profileId: ID, folder: string): Promise<string> {
+    // A profile starts, and sets its extensions up, with its first page.
+    if (!this.browser.incognito) this.browser.profiles.get(profileId)
+    const profile = this.byProfile.get(profileId)
+    if (!profile) throw new Error('this profile has no extensions')
+    if (isInside(profile.folder, folder)) throw new Error('it’s already installed from the Chrome Web Store')
+    const problem = await unpackedProblem(folder)
+    if (problem) throw new Error(problem)
+    const savedBefore = profile.unpacked.has(folder)
+    profile.unpacked.add(folder)
+    const loadedBefore = profile.session.extensions.getAllExtensions().find((extension) => extension.path === folder)
+    if (loadedBefore) profile.session.extensions.removeExtension(loadedBefore.id)
+    try {
+      return (await profile.session.extensions.loadExtension(folder)).name
+    } catch (err) {
+      if (!savedBefore) profile.unpacked.forget(folder)
+      throw err
+    }
+  }
+
+  async reload(profileId: ID, extensionId: string): Promise<string> {
+    const profile = this.byProfile.get(profileId)
+    const folder = profile?.session.extensions.getExtension(extensionId)?.path
+    if (!folder || !profile?.unpacked.has(folder)) throw new Error('only an unpacked extension can be reloaded')
+    return this.loadUnpacked(profileId, folder)
+  }
+
   async remove(profileId: ID, extensionId: string): Promise<void> {
     const profile = this.byProfile.get(profileId)
     if (!profile) return
-    await uninstallExtension(extensionId, { session: profile.session, extensionsPath: profile.folder })
+    const loadedFrom = profile.session.extensions.getExtension(extensionId)?.path
+    // An unpacked extension's folder is the user's own: only YARC's record of it goes.
+    if (loadedFrom && profile.unpacked.has(loadedFrom)) {
+      profile.unpacked.forget(loadedFrom)
+      profile.session.extensions.removeExtension(extensionId)
+    } else await uninstallExtension(extensionId, { session: profile.session, extensionsPath: profile.folder })
     this.browser.setExtensionPin(profileId, extensionId, false)
+    profile.sidePanels.removeExtension(extensionId)
     profile.grants.forget(extensionId)
     await profile.rules.forget(extensionId)
     await profile.session.clearStorageData({ origin: `chrome-extension://${extensionId}` })
@@ -165,11 +247,75 @@ export class Extensions {
 
   /** The library makes a tab it adds the active one when its own active tab is gone; YARC selects tabs itself (`activate`). */
   addTab(tab: LiveTab, win: BaseWindow): void {
+    const profile = this.byProfile.get(tab.profileId)
+    if (!profile) return
+    const tabId = tab.wc.id
+    tab.wc.once('destroyed', () => profile.sidePanels.tabRemoved(tabId))
     this.selecting = true
     try {
-      this.byProfile.get(tab.profileId)?.library.addTab(tab.wc, win)
+      profile.library.addTab(tab.wc, win)
     } finally {
       this.selecting = false
+    }
+  }
+
+  visibleSidePanel(windowId: number, profileId: ID, activeTabId?: number): VisibleSidePanel | undefined {
+    return this.byProfile.get(profileId)?.sidePanels.visibleFor(windowId, activeTabId)
+  }
+
+  isSidePanelView(view: View): boolean {
+    for (const profile of this.byProfile.values()) {
+      if (profile.sidePanels.isPanelView(view)) return true
+    }
+    return false
+  }
+
+  closeSidePanel(windowId: number, profileId: ID, activeTabId?: number): boolean {
+    return this.byProfile.get(profileId)?.sidePanels.closeVisible(windowId, activeTabId) ?? false
+  }
+
+  windowClosed(windowId: number): void {
+    for (const profile of this.byProfile.values()) profile.sidePanels.windowClosed(windowId)
+  }
+
+  private sidePanelHost(profileId: ID): ExtensionSidePanelHost {
+    const browser = this.browser
+    const openWindowId = (): number => (browser.cur?.open && !browser.cur.main.win.isDestroyed() ? browser.cur.main.win.id : -1)
+    const windowOfTab = (tab: LiveTab): number => {
+      const owner = browser.wins.find((window) => window.open && (window.peek?.tab === tab || window.main.isShown(tab.view)))
+      return owner ? owner.main.win.id : openWindowId()
+    }
+    const selectedTabId = (windowId: number): number | undefined => {
+      const targetWindow = browser.wins.find((window) => window.open && window.main.win.id === windowId)
+      if (!targetWindow) return undefined
+      const itemId = targetWindow === browser.cur ? browser.space.activeItemId : targetWindow.view.selected[targetWindow.view.activeSpaceId]
+      const tab = itemId ? browser.live.get(itemId) : undefined
+      if (!tab || tab.destroyed || tab.profileId !== profileId) return undefined
+      return tab.wc.id
+    }
+    return {
+      profileId,
+      currentWindowId: openWindowId,
+      hasMainWindow: (windowId: number): boolean => browser.wins.some((window) => window.open && window.main.win.id === windowId),
+      tabForId: (tabId: number) => {
+        for (const tab of browser.live.values()) {
+          if (!tab.destroyed && tab.profileId === profileId && tab.wc.id === tabId) {
+            return { tabId, windowId: windowOfTab(tab) }
+          }
+        }
+        return undefined
+      },
+      activeTabIdInWindow: selectedTabId,
+      lastTabActivationAt: (windowId: number): number => browser.lastTabActivationAt(windowId),
+      openExternalUrl: (windowId: number, ownerProfileId: ID, url: string): void => {
+        browser.openUrlInWindow(windowId, ownerProfileId, url)
+      },
+      onLayoutChanged: (windowId: number): void => {
+        browser.relayoutWindow(windowId)
+      },
+      onInput: (windowId: number, event, input): void => {
+        browser.handleSidePanelInput(windowId, event, input)
+      }
     }
   }
 
@@ -194,6 +340,36 @@ export class Extensions {
 
   contextMenuItems(tab: LiveTab, params: ContextMenuParams): MenuItem[] {
     return this.byProfile.get(tab.profileId)?.library.getContextMenuItems(tab.wc, params) ?? []
+  }
+
+  private activeTabInWindow(profileId: ID, windowId?: number): WebContents | undefined {
+    const browser = this.browser
+    if (windowId !== undefined) {
+      const little = [...browser.littles].find((win) => !win.win.isDestroyed() && win.profile.id === profileId && win.win.id === windowId)
+      const littleTab = little?.liveTab
+      if (littleTab && littleTab.profileId === profileId) return littleTab.wc
+    } else {
+      const focused = BrowserWindow.getFocusedWindow()
+      if (focused) {
+        const little = [...browser.littles].find((win) => win.win === focused && !win.win.isDestroyed() && win.profile.id === profileId)
+        const littleTab = little?.liveTab
+        if (littleTab && littleTab.profileId === profileId) return littleTab.wc
+      }
+    }
+    const targetWindow = windowId === undefined ? browser.cur : browser.wins.find((window) => window.open && window.main.win.id === windowId)
+    if (!targetWindow || !targetWindow.open || targetWindow.main.win.isDestroyed()) return undefined
+    let tab: LiveTab | undefined
+    if (targetWindow === browser.cur) {
+      tab = browser.activeTab()
+    } else if (targetWindow.peek && !targetWindow.peek.tab.destroyed) {
+      tab = targetWindow.peek.tab
+    } else {
+      const itemId = targetWindow.view.selected[targetWindow.view.activeSpaceId]
+      tab = itemId ? browser.live.get(itemId) : undefined
+    }
+    if (!tab || tab.destroyed || tab.profileId !== profileId) return undefined
+    if (!targetWindow.main.isShown(tab.view) && targetWindow.peek?.tab !== tab) return undefined
+    return tab.wc
   }
 }
 

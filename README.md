@@ -7,7 +7,10 @@ Arc shuts down on 22 December 2026. YARC keeps its vertical-tab sidebar, Spaces,
 runs your Chrome extensions, and brings your Arc tabs along in one step.</p>
 
 <p align="center">
-<a href="https://github.com/yenebeb/yarc/releases/latest"><b>Download for macOS, Windows or Linux</b></a><br>
+<a href="https://yenebeb.github.io/yarc/download/?for=mac"><img src="docs/site/download/mac.svg" height="72" alt="Download for macOS, Apple silicon"></a>
+<a href="https://yenebeb.github.io/yarc/download/?for=windows"><img src="docs/site/download/windows.svg" height="72" alt="Download for Windows"></a>
+<a href="https://yenebeb.github.io/yarc/download/?for=linux"><img src="docs/site/download/linux.svg" height="72" alt="Download for Linux"></a><br>
+<sub>Also for <a href="https://yenebeb.github.io/yarc/download/?for=mac-intel">Intel Macs</a>, <a href="https://yenebeb.github.io/yarc/download/?for=windows-arm">Windows on Arm</a> and <a href="https://yenebeb.github.io/yarc/download/?for=deb">Debian and Ubuntu (.deb)</a> · <a href="https://github.com/yenebeb/yarc/releases/latest">All files</a></sub><br><br>
 <a href="https://yenebeb.nl/yarc">Website</a> · <a href="#moving-from-arc">Moving from Arc</a> · <a href="#features">Features</a> · <a href="#how-yarc-is-built">How it's built</a> · <a href="#contributing">Contributing</a>
 </p>
 
@@ -83,7 +86,7 @@ Leave a tab while its video plays and it keeps going in a small player in front 
 
 ## Install
 
-Download from the **[Releases page](https://github.com/yenebeb/yarc/releases/latest)**:
+Download from the **[Releases page](https://github.com/yenebeb/yarc/releases/latest)**, whose Download table links the file for your computer:
 
 | Platform | File |
 | --- | --- |
@@ -166,7 +169,7 @@ Arc's shortcuts work. **Mod** is `⌘` on macOS and `Ctrl` on Windows. The full 
 | Close tab (unload if pinned) | `⌘W` | `Ctrl+W` / `Ctrl+F4` |
 | Reopen closed tab | `⌘⇧T` | `Ctrl+Shift+T` |
 | Pin / unpin tab | `⌘D` | `Ctrl+D` |
-| Clear unpinned (Today) tabs | `⌘⇧K` | `Ctrl+Shift+K` |
+| Clear unpinned (Today) tabs (twice to clear tabs in use) | `⌘⇧K` | `Ctrl+Shift+K` |
 | Next / previous tab | `⌘⌥↓` / `⌘⌥↑` | `Ctrl+Alt+↓` / `Ctrl+Alt+↑` |
 | Recent-tab switcher | `⌃Tab` / `⌃⇧Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Next / previous space | `⌘⌥→` / `⌘⌥←` | `Ctrl+Alt+→` / `Ctrl+Alt+←` |
@@ -217,7 +220,7 @@ Much of YARC is written with an AI coding assistant, and the commits made that w
 - **Every change is a pull request**, read by a maintainer before it merges. `main` accepts nothing else, from anyone.
 - **The tests have to pass:** type checks, unit tests, and end-to-end tests that drive the real app on Windows and Linux.
 - **A contributor's change needs a maintainer's sign-off** for that exact commit. A new commit removes it.
-- **A release waits for a maintainer's approval** before it is signed and published. An automated review can add a report to that decision; it can never make it.
+- **A release goes out only when every commit in it passed those checks**, verified again when it is built. An automated review can add a report; it can never sign a change off.
 - **The AI's instructions are public:** [CLAUDE.md](CLAUDE.md) holds the code rules and the decisions it must not undo.
 
 The whole pipeline is in [docs/security-review.md](docs/security-review.md).

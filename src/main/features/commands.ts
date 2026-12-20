@@ -1,5 +1,5 @@
 // What every shortcut, command and UI action does.
-import { app, dialog, nativeTheme, type Event, type Input } from 'electron'
+import { app, dialog, nativeTheme, type BrowserWindow, type Event, type Input } from 'electron'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -10,7 +10,9 @@ import { commandForInput, type CommandId } from '../../shared/keymap'
 import { validSettingsPatch } from '../../shared/settings'
 import { resizeGroup, splitOf } from '../../shared/split'
 import { findCanvas, findFolder, findItem, spaceItems } from '../../shared/tree'
+import { showsPeekingSidebar } from '../../shared/sidebar-geometry'
 import type { ID } from '../../shared/types'
+import { hostOf } from '../../shared/url'
 import type { Browser } from '../browser'
 import { openInChrome } from '../core/chrome'
 import { showLogFile } from '../core/log-folder'
@@ -44,6 +46,7 @@ const COMMAND_ACTIONS: Partial<Record<CommandId, Action>> = {
   newSpace: { type: 'overlay', mode: { kind: 'space-editor' } },
   tour: { type: 'startTour' },
   toggleSidebar: { type: 'toggleSidebar' },
+  lockTitleBar: { type: 'lockTitleBar' },
   copyUrl: { type: 'copyUrl' },
   copyUrlMarkdown: { type: 'copyUrl', markdown: true },
   littleArc: { type: 'littleArc' },
@@ -138,12 +141,12 @@ export function handleInput(browser: Browser, event: Event, input: Input): void 
       if (skippedTheImport) browser.toast('Welcome skipped. Bring your tabs over from Arc, Chrome or Zen any time in Settings › Import.')
       return
     }
-    browser.setOverlay({ kind: 'none' })
-    return
+    return closePanel(browser)
   }
   const cmd = commandForInput(input, isMac, browser.state.settings.shortcuts)
   if (!cmd) return
   event.preventDefault()
+  if (cmd === 'clearToday' && input.isAutoRepeat) return
   runCommand(browser, cmd)
 }
 
@@ -225,7 +228,7 @@ export function runCommand(browser: Browser, cmd: CommandId | string): void {
       browser.window.sendToOverlay(IPC.find, { step: cmd === 'findNext' ? 1 : -1 })
       return
     case 'duplicate':
-      if (tab) browser.tabs.newTab(tab.wc.getURL())
+      if (tab) browser.tabs.newTab(tab.wc.getURL(), { openerId: tab.itemId })
       return
     case 'focusPage':
       return void tab?.wc.focus()
@@ -268,13 +271,28 @@ async function afterYes(browser: Browser, question: Question | undefined, run: (
 
 const UNDOABLE = new Set<Action['type']>(['close', 'clearToday', 'move', 'moveToSpace', 'togglePin', 'addFavorite', 'newFolder', 'renameFolder', 'deleteFolder'])
 /** These take much away at once, with no question first: they say so, with a way back. */
-const SAYS_IT_CAN_BE_UNDONE: Partial<Record<Action['type'], string>> = { clearToday: 'Today cleared', deleteFolder: 'Folder deleted' }
+const SAYS_IT_CAN_BE_UNDONE: Partial<Record<Action['type'], string>> = { deleteFolder: 'Folder deleted' }
+
+const CLEAR_ARMED_TOAST_MS = 4500
+
+function sayClearToday(browser: Browser, step: number | undefined): void {
+  const kept = browser.space.today.length
+  if (step !== undefined) {
+    if (kept === 0) return browser.toast('Today cleared', { key: 'clearToday', press: { kind: 'undo', step } })
+    const message = kept === 1 ? 'Kept 1 tab in use · Clear again to close it' : `Kept ${kept} tabs in use · Clear again to close all`
+    return browser.toast(message, { key: 'clearToday', ms: CLEAR_ARMED_TOAST_MS, press: { kind: 'undo', step } })
+  }
+  if (!browser.tabs.isClearArmed(browser.state, browser.cur)) return
+  const message = kept === 1 ? 'This tab is in use · Clear again to close it' : `All ${kept} tabs are in use · Clear again to close all`
+  browser.toast(message, { key: 'clearToday', ms: CLEAR_ARMED_TOAST_MS })
+}
 
 export async function dispatch(browser: Browser, action: Action): Promise<void> {
   if (!UNDOABLE.has(action.type)) return perform(browser, action)
   const before = browser.sidebarUndo.beforeChange()
   await perform(browser, action)
   const step = browser.sidebarUndo.remember(before)
+  if (action.type === 'clearToday') return sayClearToday(browser, step)
   const said = SAYS_IT_CAN_BE_UNDONE[action.type]
   if (step !== undefined && said) browser.toast(said, { press: { kind: 'undo', step } })
 }
@@ -289,7 +307,7 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       return browser.tabs.close(action.id)
     case 'open':
       browser.setOverlay({ kind: 'none' }, false)
-      return browser.tabs.open(action.url, action.where, action.splitAt)
+      return browser.tabs.open(action.url, action.where, { splitAt: action.splitAt })
     case 'reopenClosed':
       return browser.tabs.reopenClosed()
     case 'showLog':
@@ -304,7 +322,7 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       return browser.tabs.resetToSaved(action.id)
     case 'duplicate': {
       const item = findItem(browser.state, action.id)?.item
-      if (item) browser.tabs.newTab(browser.live.get(action.id)?.wc.getURL() || item.url)
+      if (item) browser.tabs.newTab(browser.live.get(action.id)?.wc.getURL() || item.url, { openerId: action.id })
       return
     }
     case 'rename': {
@@ -328,6 +346,8 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       if (muted) muted.wc.setAudioMuted(!muted.wc.isAudioMuted())
       return browser.emitSoon()
     }
+    case 'openDespiteCertificate':
+      return browser.live.get(action.id)?.openDespiteCertificate(action.refusedCertificate)
     case 'media':
       return browser.media.card(action.id, action.op)
     case 'back':
@@ -347,6 +367,8 @@ async function perform(browser: Browser, action: Action): Promise<void> {
     }
     case 'devtoolsPopOut':
       return tab && browser.devtools.popOut(tab)
+    case 'closeSidePanel':
+      return browser.closeSidePanel()
     case 'newFolder':
       space.pinned.unshift({ kind: 'folder', id: newId(), name: action.name || 'New Folder', open: true, children: [] })
       return browser.changed()
@@ -429,8 +451,16 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       browser.cur.sidebarReveal = action.show
       return browser.setOverlay(action.show ? { kind: 'sidebar' } : { kind: 'none' }, false)
     }
+    case 'showTitleBar':
+      if (!browser.window.ownButtons || browser.state.settings.titleBarLocked || !browser.pageInFront() || browser.window.win.isFullScreen()) return
+      return browser.setOverlay({ kind: 'title-bar' }, false)
+    case 'lockTitleBar':
+      if (!browser.window.ownButtons) return
+      return changeSettings(browser, { titleBarLocked: !browser.state.settings.titleBarLocked })
+    case 'windowButton':
+      return pressWindowButton(browser.window.win, action.button)
     case 'overlay':
-      return browser.setOverlay(action.mode)
+      return action.mode.kind === 'none' ? closePanel(browser) : browser.setOverlay(action.mode)
     case 'previewSpaceColors':
       browser.colorPreview = { window: browser.cur, spaceId: action.spaceId, color: action.color, color2: action.color2 || undefined }
       return browser.emitSoon()
@@ -444,6 +474,7 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       browser.tour = undefined
       return browser.setOverlay({ kind: 'none' })
     case 'settings':
+      if (action.patch.aiHints !== undefined) setAiHintsEverywhere(browser, action.patch.aiHints)
       return changeSettings(browser, action.patch)
     case 'recordShortcut':
       browser.recordingShortcut = action.on === true
@@ -461,7 +492,7 @@ async function perform(browser: Browser, action: Action): Promise<void> {
     case 'downloadOpen':
       return browser.downloads.open(action.id, action.reveal, browser.window.win)
     case 'sharePick':
-      if (browser.sharePicker.answer(action.id, action.sourceId, action.systemAudio === true) && browser.window.overlayMode.kind === 'share-picker') browser.setOverlay({ kind: 'none' })
+      if (browser.answerSharePick(action.id, action.sourceId, action.systemAudio === true) && browser.window.overlayMode.kind === 'share-picker') browser.setOverlay({ kind: 'none' })
       return
     case 'downloadsClear':
       return browser.downloads.clearFinished()
@@ -549,10 +580,32 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       // Every window shares the setting: an Undo left over from an earlier Turn Off Everywhere must not undo a later one.
       if (action.turnedOff !== adblockTurnedOff) return browser.toast('Ad blocking was turned off again since. Turn it on in Settings.')
       return setAdblockEverywhere(browser, true)
+    case 'aiHintsPopover': {
+      const origin = browser.sidebarOrigin(browser.window.win) ?? { x: 0, y: 0 }
+      return browser.setOverlay({ kind: 'ai-hints', itemId: action.id, anchor: { ...action.anchor, x: action.anchor.x + origin.x, y: action.anchor.y + origin.y } })
+    }
+    case 'aiHintsExplain': {
+      const notice = browser.window.overlayMode
+      if (notice.kind !== 'ai-notice') return
+      notice.explained = action.on
+      return browser.setOverlay(notice, false)
+    }
+    case 'aiHintsSiteOff':
+      return switchAiHintsOffOn(browser, browser.live.get(action.id))
+    case 'aiHintsQuietSite':
+      return quietAiNoticesOn(browser, browser.live.get(action.id))
+    case 'aiHintsOff':
+      browser.setOverlay({ kind: 'none' }, false)
+      setAiHintsEverywhere(browser, false)
+      return browser.toast('AI hints are off everywhere', { press: { kind: 'aiHintsOn', turnedOff: ++aiHintsTurnedOff } })
+    case 'aiHintsOn':
+      // As for ad blocking: an Undo left over from an earlier Turn Off Everywhere must not undo a later one.
+      if (action.turnedOff !== aiHintsTurnedOff) return browser.toast('AI hints were turned off again since. Turn them on in Settings.')
+      return setAiHintsEverywhere(browser, true)
     case 'extensionsPopover': {
       if (browser.cur.peek) browser.expandPeek()
-      const origin = browser.sidebarOrigin(browser.window.win) ?? { x: 0, y: 0 }
-      return browser.setOverlay({ kind: 'extensions', profileId: action.profileId, hiddenPins: action.hiddenPins, anchor: { ...action.anchor, x: action.anchor.x + origin.x, y: action.anchor.y + origin.y } })
+      const overSidebar = browser.window.overlayMode.kind === 'sidebar' && puzzleButtonInSidebar(browser)
+      return browser.setOverlay({ kind: 'extensions', profileId: action.profileId, hiddenPins: action.hiddenPins, anchor: action.anchor, overSidebar })
     }
     case 'itemMenu':
       return buildItemMenu(browser, action.id)?.popup({ window: browser.window.win })
@@ -560,15 +613,19 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       return buildFolderMenu(browser, action.id)?.popup({ window: browser.window.win })
     case 'canvasMenu':
       return buildCanvasMenu(browser, action.id)?.popup({ window: browser.window.win })
-    case 'appMenu':
-      return buildAppMenu(browser).popup({ window: browser.window.win, x: Math.round(Number(action.x)), y: Math.round(Number(action.y)) })
+    case 'appMenu': {
+      const origin = browser.sidebarOrigin(browser.window.win) ?? { x: 0, y: 0 }
+      return buildAppMenu(browser).popup({ window: browser.window.win, x: Math.round(Number(action.x) + origin.x), y: Math.round(Number(action.y) + origin.y) })
+    }
     case 'renameCanvas':
       browser.canvases.rename(action.id, String(action.name))
       return browser.changed()
     case 'agentNewToken':
       return browser.agent?.newToken()
     case 'agentCopyCommand':
-      return browser.agent?.copyCommand()
+      return browser.agent?.copyCommand(action.format)
+    case 'agentCopyUrl':
+      return browser.agent?.copyUrl()
     case 'agentNote':
       browser.setOverlay({ kind: 'none' }, false)
       return browser.agent?.addNote(String(action.itemId), String(action.text), action.pick)
@@ -596,6 +653,10 @@ async function perform(browser: Browser, action: Action): Promise<void> {
       browser.setOverlay({ kind: 'none' }, false)
       browser.tabs.newTab('https://chromewebstore.google.com/category/extensions')
       return
+    case 'loadUnpackedExtension':
+      return loadUnpackedExtension(browser, action.profileId)
+    case 'reloadExtension':
+      return toastWhenLoaded(browser, browser.cur, browser.extensions.reload(action.profileId, action.id), 'Reloaded')
     case 'extensionOptions': {
       const optionsUrl = browser.extensionList[action.profileId]?.find((extension) => extension.id === action.id)?.optionsUrl
       if (!optionsUrl) return
@@ -610,14 +671,52 @@ async function perform(browser: Browser, action: Action): Promise<void> {
   }
 }
 
+async function loadUnpackedExtension(browser: Browser, profileId: ID): Promise<void> {
+  const window = browser.cur
+  const { canceled, filePaths } = await dialog.showOpenDialog(browser.window.win, { title: 'Load an unpacked extension', buttonLabel: 'Load', properties: ['openDirectory'] })
+  if (canceled || !filePaths[0]) return
+  await toastWhenLoaded(browser, window, browser.extensions.loadUnpacked(profileId, filePaths[0]), 'Loaded')
+}
+
+async function toastWhenLoaded(browser: Browser, window: Browser['cur'], loading: Promise<string>, done: string): Promise<void> {
+  const toastText = await loading.then(
+    (name) => `${done} ${name}`,
+    (error: Error) => `Couldn’t load it: ${error.message}`
+  )
+  browser.resumeIn(window, () => browser.toast(toastText))
+}
+
+const puzzleButtonInSidebar = (browser: Browser): boolean => isMac || browser.state.settings.addressInSidebar
+
+function closePanel(browser: Browser): void {
+  const current = browser.window.overlayMode
+  if (current.kind === 'extensions' && current.overSidebar && !browser.state.settings.sidebarVisible) return backToPeekingSidebar(browser)
+  browser.setOverlay({ kind: 'none' })
+}
+
+/** The reveal watcher, not the list, decides when the sidebar goes: the pointer may still be over it. */
+function backToPeekingSidebar(browser: Browser): void {
+  const listHadKeyboard = !!browser.window.overlay?.webContents.isFocused()
+  browser.setOverlay({ kind: 'sidebar' }, false)
+  browser.cur.sidebarReveal = true
+  if (listHadKeyboard) browser.focusWhatIsShown()
+}
+
 function toggleSidebar(browser: Browser): void {
   const settings = browser.state.settings
   settings.sidebarVisible = !settings.sidebarVisible
   browser.cur.sidebarReveal = false
-  if (browser.window.overlayMode.kind === 'sidebar') browser.window.setOverlay({ kind: 'none' }, undefined)
+  if (showsPeekingSidebar(browser.window.overlayMode)) browser.window.setOverlay({ kind: 'none' }, undefined)
   browser.relayout()
   if (browser.tour && browser.window.overlayMode.kind === 'none') browser.setOverlay({ kind: 'tour' }, false)
   browser.tourEvent('toggleSidebar')
+}
+
+function pressWindowButton(win: BrowserWindow, button: Extract<Action, { type: 'windowButton' }>['button']): void {
+  if (button === 'minimize') return win.minimize()
+  if (button === 'close') return win.close()
+  if (win.isMaximized()) win.unmaximize()
+  else win.maximize()
 }
 
 let adblockTurnedOff = 0
@@ -628,15 +727,31 @@ function setAdblockEverywhere(browser: Browser, on: boolean): void {
   browser.emitAll()
 }
 
+let aiHintsTurnedOff = 0
+
+function setAiHintsEverywhere(browser: Browser, on: boolean): void {
+  for (const owner of browser.everyController()) changeSettings(owner, { aiHints: on })
+  browser.emitAll()
+}
+
 function changeSettings(browser: Browser, patch: Extract<Action, { type: 'settings' }>['patch']): void {
-  Object.assign(browser.state.settings, validSettingsPatch(browser.state.settings, patch, isMac))
+  const clean = validSettingsPatch(browser.state.settings, patch, isMac)
+  Object.assign(browser.state.settings, clean)
   browser.adblock.sync(browser.state.settings)
+  // Every window shares the list, and only the main settings say whether it is kept up to date.
+  if (!browser.main) browser.aiHints.sync(browser.state.settings.aiHints)
+  if (patch.aiHints !== undefined) browser.dropAiNoticesSwitchedOff()
   if (patch.theme) nativeTheme.themeSource = patch.theme
   if (patch.autoUpdate !== undefined) browser.updater.sync()
+  if (clean.reduceMotion !== undefined) browser.syncReduceMotion(clean.reduceMotion)
   if (patch.agentControl !== undefined || patch.agentPort !== undefined) void browser.agent?.sync()
   if (patch.syncSpaces !== undefined) browser.historySync?.spacesSwitched()
-  if (patch.sidebarRight !== undefined) for (const other of browser.wins) if (other !== browser.cur) browser.inWin(other, () => browser.layout())
+  if (patch.titleBarLocked && browser.window.overlayMode.kind === 'title-bar') browser.setOverlay({ kind: 'none' }, false)
+  if (patch.sidebarRight !== undefined || patch.titleBarLocked !== undefined || patch.sidePanelWidth !== undefined) {
+    for (const other of browser.wins) if (other !== browser.cur) browser.inWin(other, () => browser.layout())
+  }
   browser.relayout()
+  if (patch.addressInSidebar !== undefined) browser.reopenWindows()
 }
 
 async function openTabInChrome(browser: Browser, tab: LiveTab | undefined, id?: ID): Promise<void> {
@@ -650,5 +765,25 @@ function toggleAdblockOn(browser: Browser, tab: LiveTab | undefined): void {
   const toggled = tab && browser.adblock.toggleSite(browser.state.settings, tab.wc)
   if (!toggled) return
   browser.toast(toggled.allowed ? `Ads allowed on ${toggled.host}` : `Blocking ads on ${toggled.host}`)
+  browser.changed()
+}
+
+function switchAiHintsOffOn(browser: Browser, tab: LiveTab | undefined): void {
+  const host = tab && hostOf(tab.wc.getURL())
+  const settings = browser.state.settings
+  if (!host || settings.aiHintsOff.includes(host)) return
+  settings.aiHintsOff = [...settings.aiHintsOff, host]
+  browser.toast(`No AI hints on ${host}. Settings brings them back.`)
+  browser.dropAiNoticesSwitchedOff()
+  browser.changed()
+}
+
+function quietAiNoticesOn(browser: Browser, tab: LiveTab | undefined): void {
+  const host = tab && hostOf(tab.wc.getURL())
+  const settings = browser.state.settings
+  browser.setOverlay({ kind: 'none' }, false)
+  if (!host || settings.aiHintsQuiet.includes(host)) return
+  settings.aiHintsQuiet = [...settings.aiHintsQuiet, host]
+  browser.toast(`No more AI notices on ${host}. Its tab keeps the badge.`)
   browser.changed()
 }

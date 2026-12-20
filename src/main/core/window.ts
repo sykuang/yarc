@@ -2,6 +2,7 @@ import { nativeTheme, screen, WebContentsView, type BrowserWindow, type BrowserW
 import { release } from 'node:os'
 import { IPC } from '../../shared/ipc'
 import { sameRect } from '../../shared/state-sync'
+import { showsPeekingSidebar } from '../../shared/sidebar-geometry'
 import type { OverlayMode } from '../../shared/types'
 import type { AgentBarView } from './agent-bar-view'
 import { perf } from './perf'
@@ -52,8 +53,12 @@ export class MainWindow {
   private pointerWatch: ((p: Point) => void) | undefined
   private pointerStops = new Map<WebContents, () => void>()
 
-  /** `background`: windows restored behind the front one. */
-  constructor(bounds: Partial<Rectangle> | undefined, background = false) {
+  /** `background`: windows restored behind the front one. `ownButtons`: Windows, Linux without the toolbar strip, so the UI draws minimize, maximize and close. */
+  constructor(
+    bounds: Partial<Rectangle> | undefined,
+    background = false,
+    readonly ownButtons = false
+  ) {
     const area = screen.getPrimaryDisplay().workArea
     if (bounds?.x !== undefined && bounds.y !== undefined && !onSomeDisplay(bounds as Rectangle)) bounds = { width: bounds.width, height: bounds.height }
     const options: Omit<BrowserWindowConstructorOptions, 'webPreferences'> = {
@@ -74,10 +79,10 @@ export class MainWindow {
     } else {
       options.backgroundColor = nativeTheme.shouldUseDarkColors ? DARK_WINDOW_BG : '#e9e7f3'
       this.captionDark = nativeTheme.shouldUseDarkColors
-      options.titleBarOverlay = { color: '#00000000', symbolColor: captionSymbols(this.captionDark), height: CAPTION_H }
+      if (!ownButtons) options.titleBarOverlay = { color: '#00000000', symbolColor: captionSymbols(this.captionDark), height: CAPTION_H }
     }
     this.win = uiWindow('index', options)
-    if (!mac) {
+    if (!mac && !ownButtons) {
       const sync = () => this.syncCaption()
       nativeTheme.on('updated', sync)
       this.win.once('closed', () => nativeTheme.off('updated', sync))
@@ -126,7 +131,12 @@ export class MainWindow {
 
   /** Windows, Linux: the toolbar's strip, kept in fullscreen too as it holds the address. */
   captionHeight(): number {
-    return mac ? 0 : CAPTION_H
+    return mac || this.ownButtons ? 0 : CAPTION_H
+  }
+
+  /** Above the page: the toolbar's strip, or the title bar YARC draws while it is locked. */
+  topBarHeight(titleBarLocked: boolean): number {
+    return this.ownButtons && titleBarLocked ? CAPTION_H : this.captionHeight()
   }
 
   /** Electron shows them again at macOS's default spot, out of line with the sidebar's top bar. */
@@ -142,19 +152,19 @@ export class MainWindow {
   }
 
   private syncCaption(): void {
-    if (mac || this.win.isDestroyed()) return
+    if (mac || this.ownButtons || this.win.isDestroyed()) return
     const dark = this.appearance ? this.appearance === 'dark' : nativeTheme.shouldUseDarkColors
     if (dark === this.captionDark) return
     this.captionDark = dark
     this.win.setTitleBarOverlay({ symbolColor: captionSymbols(dark) })
   }
 
-  contentRect(sidebarVisible: boolean, sidebarWidth: number, right: boolean, fullscreenPage: boolean): Rectangle {
+  contentRect(sidebarVisible: boolean, sidebarWidth: number, right: boolean, fullscreenPage: boolean, titleBarLocked: boolean): Rectangle {
     const { width, height } = this.size()
     if (fullscreenPage) return { x: 0, y: 0, width, height }
     const side = sidebarVisible ? sidebarWidth : PAD
     const w = Math.max(100, width - side - PAD)
-    const top = Math.max(PAD, this.captionHeight())
+    const top = Math.max(PAD, this.topBarHeight(titleBarLocked))
     return { x: right ? PAD : side, y: top, width: w, height: Math.max(100, height - top - PAD) }
   }
 
@@ -237,7 +247,7 @@ export class MainWindow {
 
   /** <browser-action-list> measures its anchor inside the view showing the sidebar, not the window. */
   sidebarOrigin(): Point {
-    if (this.overlayMode.kind !== 'sidebar' || !this.overlay) return { x: 0, y: 0 }
+    if (!showsPeekingSidebar(this.overlayMode) || !this.overlay) return { x: 0, y: 0 }
     const { x, y } = this.overlay.getBounds()
     return { x, y }
   }
@@ -266,7 +276,7 @@ export class MainWindow {
       this.overlayAttached = true
       this.raiseOverlay()
     }
-    const keepFocus = mode.kind === 'sidebar' || mode.kind === 'notice' || mode.kind === 'peek' || mode.kind === 'split-drop' || mode.kind === 'tour'
+    const keepFocus = mode.kind === 'sidebar' || mode.kind === 'title-bar' || mode.kind === 'notice' || mode.kind === 'ai-notice' || mode.kind === 'peek' || mode.kind === 'split-drop' || mode.kind === 'tour'
     // A question over the panel keeps the keys until it is answered: Esc is its Cancel, not the panel's close.
     if (!keepFocus && !this.questions?.waiting && (!sameMode || !view.webContents.isFocused())) view.webContents.focus()
   }

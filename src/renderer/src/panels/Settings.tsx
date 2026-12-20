@@ -3,12 +3,13 @@ import logo from '../../../../build/icon.svg'
 import { cleanMatch } from '../../../shared/link-routes'
 import { permissionLabel, siteName, type SitePermissionRow } from '../../../shared/permissions'
 import { THEMES } from '../../../shared/settings'
-import { SIDEBAR_WIDTH, type AppState, type ExtensionInfo, type Profile, type SearchEngine, type SettingsSection as Section } from '../../../shared/types'
+import { SIDEBAR_WIDTH, type AppState, type Profile, type SearchEngine, type SettingsSection as Section } from '../../../shared/types'
 import { SEARCH_ENGINES } from '../../../shared/url'
-import { activeSpace, dispatch } from '../api'
+import { activeSpace, dispatch, isMac } from '../api'
 import { Icon, type IconName } from '../icons'
 import { Group, HoursSelect, patch, Row, Select, ToggleRow, type HoursOption } from './settings-controls'
 import { AgentSettings } from './AgentSettings'
+import { ExtensionSettings } from './ExtensionSettings'
 import { ShortcutSettings } from './ShortcutSettings'
 import { SyncSettings } from './SyncSettings'
 import './panels.css'
@@ -86,7 +87,7 @@ export function Settings({ state, section: initial = 'general', close }: { state
           {section === 'sync' && <SyncSettings state={state} />}
           {section === 'sites' && <SitePermissions state={state} />}
           {section === 'import' && <Import />}
-          {section === 'extensions' && <Extensions state={state} />}
+          {section === 'extensions' && <ExtensionSettings state={state} />}
           {section === 'shortcuts' && <ShortcutSettings shortcuts={state.settings.shortcuts} />}
           {section === 'agents' && <AgentSettings state={state} />}
           {section === 'about' && <About version={state.appVersion} />}
@@ -121,6 +122,19 @@ function General({ state }: { state: AppState }) {
           checked={settings.adblock}
           onChange={(on) => patch({ adblock: on })}
         />
+        <ToggleRow
+          title="Hint at AI-written sites"
+          hint="An AI badge on the tab of a site that is on a list of AI content farms, and a notice at the top of its page when you arrive there. The list is downloaded once a day and checked on this computer: nothing about what you visit is sent anywhere."
+          checked={settings.aiHints}
+          onChange={(on) => patch({ aiHints: on })}
+        />
+        {settings.aiHints && settings.aiHintsOff.length + settings.aiHintsQuiet.length > 0 ? (
+          <Row title="Sites with AI hints or notices switched off" hint={[...new Set([...settings.aiHintsOff, ...settings.aiHintsQuiet])].join(', ')}>
+            <button className="btn" onClick={() => patch({ aiHintsOff: [], aiHintsQuiet: [] })}>
+              Show Hints Again
+            </button>
+          </Row>
+        ) : null}
         <Row title="Archive unpinned tabs" hint="Tabs in Today that you haven't used for a while move to the Archive.">
           <HoursSelect label="Archive unpinned tabs" value={settings.archiveAfterHours} options={ARCHIVE_OPTIONS} onChange={(hours) => patch({ archiveAfterHours: hours })} />
         </Row>
@@ -154,6 +168,28 @@ function General({ state }: { state: AppState }) {
           <span className="set-value">{width}px</span>
         </Row>
         <ToggleRow title="Sidebar on the right" hint="Put the sidebar on the other side of the window." checked={settings.sidebarRight} onChange={(on) => patch({ sidebarRight: on })} />
+        <ToggleRow
+          title="Reduce motion"
+          hint="Turn off sidebar slides, panel animations and moving waves without changing your system setting."
+          checked={settings.reduceMotion}
+          onChange={(on) => patch({ reduceMotion: on })}
+        />
+        {isMac ? null : (
+          <ToggleRow
+            title="Address in the sidebar"
+            hint="The address and buttons sit atop the sidebar. The bar across the top, to move the window and minimize, maximize or close it, drops down when the pointer reaches the top."
+            checked={settings.addressInSidebar}
+            onChange={(on) => patch({ addressInSidebar: on })}
+          />
+        )}
+        {!isMac && settings.addressInSidebar ? (
+          <ToggleRow
+            title="Lock the title bar"
+            hint="Keep the bar with the window’s buttons shown above the page, instead of dropping it down when the pointer reaches the top."
+            checked={settings.titleBarLocked}
+            onChange={(on) => patch({ titleBarLocked: on })}
+          />
+        ) : null}
       </Group>
       <Group title="Little Window and Peek">
         <ToggleRow
@@ -409,49 +445,6 @@ function Import() {
             Export Everything…
           </button>
         </Row>
-      </Group>
-    </>
-  )
-}
-
-const nameAndId = (extension: ExtensionInfo) => `${extension.name}\n${extension.id}`
-
-function Extensions({ state }: { state: AppState }) {
-  const space = activeSpace(state)
-  const profile = state.profiles.find((profile) => profile.id === space.profileId)
-  const list = state.extensions[space.profileId] ?? []
-  const remove = (extension: ExtensionInfo) => dispatch({ type: 'removeExtension', profileId: space.profileId, id: extension.id, ask: true })
-  return (
-    <>
-      <Group>
-        <Row title="Chrome Web Store" hint="Install Chrome extensions into this profile.">
-          <button className="btn primary" onClick={() => dispatch({ type: 'extensionsStore' })}>
-            Get extensions
-          </button>
-        </Row>
-      </Group>
-      <p className="set-note">
-        Extensions are installed per profile, so they only show up in spaces that use the same profile. Showing{' '}
-        <strong>{profile?.name ?? 'this profile'}</strong> (used by {space.emoji ? `${space.emoji} ` : ''}
-        {space.name}).
-      </p>
-      <Group title="Installed">
-        {list.length === 0 && <div className="set-empty">No extensions installed in this profile yet.</div>}
-        {list.map((extension) => (
-          <div key={extension.id} className="set-row set-ext">
-            {extension.icon ? <img className="set-ext-icon" src={extension.icon} alt="" /> : <span className="set-ext-icon"><Icon name="puzzle" /></span>}
-            <span className="set-row-title" title={nameAndId(extension)}>{extension.name}</span>
-            <span className="set-ext-id" title={nameAndId(extension)}>{extension.id}</span>
-            {extension.optionsUrl && (
-              <button className="btn" onClick={() => dispatch({ type: 'extensionOptions', profileId: space.profileId, id: extension.id })}>
-                Options
-              </button>
-            )}
-            <button className="btn" onClick={() => remove(extension)}>
-              Remove
-            </button>
-          </div>
-        ))}
       </Group>
     </>
   )

@@ -129,7 +129,12 @@ export interface Settings {
   devtoolsWidth: number
   devtoolsHeight: number
   devtoolsBottom: boolean
+  sidePanelWidth: number
   sidebarRight: boolean
+  /** Windows, Linux: the address and the nav buttons sit atop the sidebar as on the Mac, with no strip across the top; YARC draws the window's buttons, shown when the pointer reaches the top-right corner. */
+  addressInSidebar: boolean
+  /** With `addressInSidebar`: the title bar stays shown and the page starts below it, instead of dropping down when the pointer reaches the top. */
+  titleBarLocked: boolean
   /** 0 = never. */
   archiveAfterHours: number
   searchEngine: SearchEngine
@@ -143,8 +148,15 @@ export interface Settings {
   /** Links from pinned tabs and favorites to other sites open in Peek instead of replacing the page. */
   peekPinnedLinks: boolean
   theme: 'system' | 'light' | 'dark'
+  reduceMotion: boolean
   adblock: boolean
   adblockAllowlist: string[]
+  /** A badge on the tab of a site a list says is written by AI, and a notice over its page on arriving there (src/main/features/ai-hints.ts). */
+  aiHints: boolean
+  /** Sites the hints are switched off on, as `hostOf` names them. */
+  aiHintsOff: string[]
+  /** Sites whose notice at the top of the page is switched off: the badge on the tab stays. */
+  aiHintsQuiet: string[]
   autoUpdate: boolean
   floatVideos: boolean
   shortcuts: Shortcuts
@@ -258,6 +270,10 @@ export interface LiveInfo {
   agent?: boolean
   /** The page isn't showing: the window says why, where the page would be. */
   problem?: PageProblem
+  /** The site's certificate couldn't be checked: the page was refused, or opened anyway. */
+  unverified?: boolean
+  /** On the list of AI-written sites, while AI hints are on and not switched off for the site. */
+  aiListed?: boolean
 }
 
 export interface DownloadItemInfo {
@@ -274,8 +290,16 @@ export interface DownloadItemInfo {
 export interface ExtensionInfo {
   id: string
   name: string
-  icon?: string
   optionsUrl?: string
+  unpacked?: boolean
+}
+
+export interface SidePanelLayout {
+  extensionId: string
+  profileId: ID
+  title: string
+  bar: Rect
+  rect: Rect
 }
 
 export interface AppState extends PersistedState {
@@ -292,13 +316,15 @@ export interface AppState extends PersistedState {
   tabDrag?: ID
   /** The command bar is open to make a new tab, so the sidebar highlights "New Tab". */
   newTabOpen: boolean
+  /** A second Clear in this space will also close tabs currently in use. */
+  clearTodayArmed?: boolean
   /** The window is in front and its start surface shows, so the sea's waves move. */
   seaMoving: boolean
   peek?: LiveInfo
   /** The running YARC's version, for About; empty in a development build. */
   appVersion: string
   /** `elsewhere`: live in another window, shown here as a still. `bar`: a split pane's bar above the page. */
-  layout: { content: Rect; views: { id: ID; rect: Rect; bar?: Rect; elsewhere?: boolean }[]; splitId?: ID; devtools?: { id: ID; bar: Rect; rect: Rect }[] }
+  layout: { content: Rect; views: { id: ID; rect: Rect; bar?: Rect; elsewhere?: boolean }[]; splitId?: ID; devtools?: { id: ID; bar: Rect; rect: Rect }[]; sidePanel?: SidePanelLayout }
   update: UpdateStatus
   /** While changes wait that the user hasn't looked at: the sidebar's What's New pill. Nothing opens by itself. */
   whatsNew?: { boards: FeatureBoard[] }
@@ -382,6 +408,8 @@ export type OverlayMode =
   | { kind: 'share-picker'; id: string; site: string; sources: ShareSource[]; systemAudio: boolean }
   /** A short message over the top of the page that doesn't take the keyboard. */
   | { kind: 'notice'; text: string }
+  /** `explained`: the pointer is on Says who?, so the view has room for what it says under the notice. */
+  | { kind: 'ai-notice'; itemId: ID; site: string; explained?: boolean }
   | { kind: 'settings'; section?: SettingsSection }
   | { kind: 'library'; tab?: 'archive' | 'history' | 'downloads' | 'spaces' | 'bends' }
   | { kind: 'bends'; anchor: Rect }
@@ -392,9 +420,12 @@ export type OverlayMode =
   /** No `folderId` = a new one. */
   | { kind: 'live-folder'; folderId?: ID }
   | { kind: 'sidebar' }
-  /** `anchor`: the puzzle button, in window coordinates. */
-  | { kind: 'extensions'; profileId: ID; anchor: Rect; hiddenPins: string[] }
+  /** For `Settings.addressInSidebar`: a title bar that drops down over the top of the page, to drag the window, with minimize, maximize and close. */
+  | { kind: 'title-bar' }
+  /** `anchor`: the puzzle button, in the overlay's coordinates. `overSidebar`: opened from the peeking sidebar, which stays out under it. */
+  | { kind: 'extensions'; profileId: ID; anchor: Rect; hiddenPins: string[]; overSidebar?: boolean }
   | { kind: 'adblock'; itemId: ID; anchor: Rect }
+  | { kind: 'ai-hints'; itemId: ID; anchor: Rect }
   | { kind: 'switcher'; order: ID[]; index: number }
   /** The overlay draws the dimmed backdrop and Peek's buttons beside `card`. */
   | { kind: 'peek'; card: Rect }
@@ -429,4 +460,5 @@ export interface SearchResult {
 export interface DefaultBrowserState {
   name: string
   isYarc: boolean
+  busy?: boolean
 }

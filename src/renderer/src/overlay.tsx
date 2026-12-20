@@ -1,14 +1,15 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ComponentType } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { appearanceOf } from '../../shared/sea'
 import { createRoot } from 'react-dom/client'
 import { MAX_PANES, paneIds, placePane, previewRect, sideAt, type Side } from '../../shared/split'
-import { TOP_BAR_HEIGHT } from '../../shared/sidebar-geometry'
+import { showsPeekingSidebar, TOP_BAR_HEIGHT } from '../../shared/sidebar-geometry'
 import { findItem, tabTitle } from '../../shared/tree'
 import type { AppState, ID, OverlayMode, Rect } from '../../shared/types'
-import { activeSpace, arc, cx, dispatch, displayHost, isMac, useAppState, useOverlayMode, useSpaceTheme } from './api'
+import { activeSpace, arc, cx, dispatch, displayHost, isMac, showsToolbar, useAppState, useOverlayMode, useSpaceTheme } from './api'
 import { Favicon, Icon } from './icons'
 import { CommandBar } from './panels/CommandBar'
 import { Sidebar } from './Sidebar'
+import { TitleBar } from './title-bar'
 import './styles.css'
 
 function lazyPanel<M, P>(load: () => Promise<M>, pick: (panelModule: M) => ComponentType<P>) {
@@ -16,6 +17,8 @@ function lazyPanel<M, P>(load: () => Promise<M>, pick: (panelModule: M) => Compo
 }
 
 const AdblockPopover = lazyPanel(() => import('./panels/AdblockPopover'), (panelModule) => panelModule.AdblockPopover)
+const AiNotice = lazyPanel(() => import('./panels/AiNotice'), (panelModule) => panelModule.AiNotice)
+const AiHintsPopover = lazyPanel(() => import('./panels/AiHintsPopover'), (panelModule) => panelModule.AiHintsPopover)
 const ExtensionsPopover = lazyPanel(() => import('./panels/ExtensionsPopover'), (panelModule) => panelModule.ExtensionsPopover)
 const UpdateReady = lazyPanel(() => import('./panels/Intro'), (panelModule) => panelModule.UpdateReady)
 const WhatsNew = lazyPanel(() => import('./panels/Intro'), (panelModule) => panelModule.WhatsNew)
@@ -40,7 +43,7 @@ function App() {
   const state = useAppState()
   const { mode, opened } = useOverlayMode()
   const space = state ? activeSpace(state) : undefined
-  const appearanceOfRevealedSidebarOnly = mode.kind === 'sidebar' && space ? appearanceOf(space) : undefined
+  const appearanceOfRevealedSidebarOnly = showsPeekingSidebar(mode) && space ? appearanceOf(space) : undefined
   useSpaceTheme(space, appearanceOfRevealedSidebarOnly)
 
   if (!state || mode.kind === 'none') return null
@@ -52,12 +55,13 @@ function renderOverlay(state: AppState, mode: Exclude<OverlayMode, { kind: 'none
   switch (mode.kind) {
     case 'sidebar':
       return (
-        <div className={cx(isMac ? 'mac' : 'win', state.fullscreen && 'fullscreen', state.settings.sidebarRight && 'sidebar-right')} style={{ height: '100%' }}>
+        <PeekingSidebar state={state}>
           {/* Zones first so the sidebar stays on top: only over the page does a drag make a split. */}
-          {state.tabDrag ? <SplitDropZones state={state} overlayInWindow={{ x: 0, y: isMac ? 0 : TOP_BAR_HEIGHT }} /> : null}
-          <Sidebar state={state} floating />
-        </div>
+          {state.tabDrag ? <SplitDropZones state={state} overlayInWindow={{ x: 0, y: showsToolbar(state) ? TOP_BAR_HEIGHT : 0 }} /> : null}
+        </PeekingSidebar>
       )
+    case 'title-bar':
+      return <TitleBar state={state} />
     case 'find':
       return <FindBar key={freshOnEachOpen} />
     case 'notice':
@@ -66,6 +70,8 @@ function renderOverlay(state: AppState, mode: Exclude<OverlayMode, { kind: 'none
           {mode.text}
         </div>
       )
+    case 'ai-notice':
+      return <AiNotice key={freshOnEachOpen} itemId={mode.itemId} site={mode.site} close={close} />
     case 'switcher':
       return <Switcher state={state} order={mode.order} index={mode.index} />
     case 'command':
@@ -75,10 +81,14 @@ function renderOverlay(state: AppState, mode: Exclude<OverlayMode, { kind: 'none
           <CommandBar key={freshOnEachOpen} state={state} mode={mode} close={close} />
         </>
       )
-    case 'extensions':
-      return <ExtensionsPopover key={freshOnEachOpen} state={state} profileId={mode.profileId} hiddenPins={mode.hiddenPins} anchor={mode.anchor} close={close} />
+    case 'extensions': {
+      const list = <ExtensionsPopover key={freshOnEachOpen} state={state} profileId={mode.profileId} hiddenPins={mode.hiddenPins} anchor={mode.anchor} close={close} />
+      return mode.overSidebar ? <PeekingSidebar state={state} above={<Suspense fallback={null}>{list}</Suspense>} /> : list
+    }
     case 'adblock':
       return <AdblockPopover key={freshOnEachOpen} state={state} itemId={mode.itemId} anchor={mode.anchor} close={close} />
+    case 'ai-hints':
+      return <AiHintsPopover key={freshOnEachOpen} state={state} itemId={mode.itemId} anchor={mode.anchor} close={close} />
     case 'settings':
       return (
         <>
@@ -336,6 +346,17 @@ function Switcher({ state, order, index }: { state: AppState; order: string[]; i
         })}
       </div>
     </>
+  )
+}
+
+// The same element with or without the list over it: React rebuilds what's under a changed one, replaying the slide-in and losing the tab list's scroll.
+function PeekingSidebar({ state, children, above }: { state: AppState; children?: ReactNode; above?: ReactNode }) {
+  return (
+    <div className={cx(isMac ? 'mac' : 'win', state.fullscreen && 'fullscreen', state.settings.sidebarRight && 'sidebar-right')} style={{ height: '100%' }}>
+      {children}
+      <Sidebar state={state} floating />
+      {above}
+    </div>
   )
 }
 

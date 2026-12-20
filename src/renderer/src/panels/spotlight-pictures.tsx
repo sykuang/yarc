@@ -497,7 +497,76 @@ function BendsFromArc() {
   )
 }
 
+function AddressInSidebar() {
+  return (
+    <div className="ais-scene">
+      <MiniWindow active={2}>
+        <div className="ais-title-bar">
+          <Icon name="pin" size={9} stroke={2} />
+          <Icon name="minimize" size={9} stroke={2} />
+          <Icon name="maximize" size={9} stroke={2} />
+          <Icon name="x" size={9} stroke={2} />
+        </div>
+        <div className="ais-page">
+          <i />
+          <i />
+          <i />
+        </div>
+      </MiniWindow>
+      <span className="ais-pointer" />
+    </div>
+  )
+}
+
+function AiHints() {
+  return (
+    <div className="aih-scene">
+      <MiniWindow active={1}>
+        <div className="aih-notice">
+          <b>AI</b>
+          <i />
+        </div>
+        <div className="ais-page">
+          <i />
+          <i />
+          <i />
+        </div>
+      </MiniWindow>
+      <b className="aih-badge">AI</b>
+    </div>
+  )
+}
+
+function ExtensionSidePanel() {
+  return (
+    <div className="esp-scene">
+      <MiniWindow active={1}>
+        <div className="esp-layout">
+          <div className="esp-page">
+            <i />
+            <i />
+            <i />
+          </div>
+          <div className="esp-panel">
+            <div className="esp-head">
+              <b />
+              <i />
+            </div>
+            <div className="esp-body">
+              <i />
+              <i />
+            </div>
+          </div>
+        </div>
+      </MiniWindow>
+    </div>
+  )
+}
+
 const PICTURES: Record<string, () => ReactNode> = {
+  'extension-side-panel': ExtensionSidePanel,
+  'ai-hints': AiHints,
+  'address-in-sidebar': AddressInSidebar,
   sea: SeaPicture,
   'sea-turn-it-on': SeaTurnItOn,
   'sea-start-page': SeaStartPage,

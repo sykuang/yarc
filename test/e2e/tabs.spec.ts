@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator } from '@playwright/test'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { PinnedFolder } from '../../src/shared/types'
@@ -15,11 +15,13 @@ import {
   hits,
   inActiveTab,
   openTab,
+  otherSite,
   overlay,
   overlayKind,
   pageWithUrl,
   restart,
   scratchFolder,
+  selfSignedSite,
   serveFeed,
   sidebar,
   space,
@@ -31,13 +33,72 @@ import {
 
 useApp()
 
-test('a link that opens in a new window opens as a new tab at the top of Today', async () => {
+test('a link that opens in a new window opens as an active tab above its opener in Today', async () => {
   await openTab('/one')
 
   await (await pageWithUrl('/one')).locator('#blank').click()
 
   await expect.poll(async () => (await space()).today[0]?.url).toBe(`${base}/child-of-one`)
   await expect.poll(async () => (await space()).activeItemId).toBe((await space()).today[0].id)
+})
+
+test('links opened or duplicated from a Today tab appear right above it', async () => {
+  const opener = await openTab('/one')
+  await openTab('/above-a')
+  await openTab('/above-b')
+  await dispatch({ type: 'activate', id: opener })
+
+  await (await pageWithUrl('/one')).locator('#blank').click()
+  await expect.poll(async () => (await space()).today.map((tab) => tab.url.replace(base, ''))).toEqual([
+    '/above-b',
+    '/above-a',
+    '/child-of-one',
+    '/one'
+  ])
+
+  await dispatch({ type: 'duplicate', id: opener })
+  await expect.poll(async () => (await space()).today.map((tab) => tab.url.replace(base, ''))).toEqual([
+    '/above-b',
+    '/above-a',
+    '/child-of-one',
+    '/one',
+    '/one'
+  ])
+  const afterDuplicate = (await space()).today
+  expect(afterDuplicate[3].id).not.toBe(opener)
+  expect(afterDuplicate[4].id).toBe(opener)
+})
+
+test('duplicating a pinned tab opens the copy at the top of Today', async () => {
+  await openTab('/existing-today')
+  const pinned = await openTab('/pin-opener')
+  await dispatch({ type: 'togglePin', id: pinned })
+
+  await dispatch({ type: 'duplicate', id: pinned })
+  await expect.poll(async () => (await space()).today.map((tab) => tab.url.replace(base, ''))).toEqual([
+    '/pin-opener',
+    '/existing-today'
+  ])
+})
+
+test('a link opened from the later pane of a Today split lands above the split row without separating its panes', async () => {
+  const leftId = await openTab('/left')
+  await dispatch({ type: 'open', url: `${base}/right`, where: 'split' })
+  await expect.poll(async () => (await state()).layout.views.length).toBe(2)
+  const rightId = (await space()).activeItemId!
+  await openTab('/top-tab')
+  expect((await space()).today.map((tab) => tab.id).slice(1)).toEqual([rightId, leftId])
+
+  await dispatch({ type: 'activate', id: leftId })
+  await (await pageWithUrl('/left')).locator('#blank').click()
+
+  await expect.poll(async () => (await space()).today.map((tab) => tab.url.replace(base, ''))).toEqual([
+    '/top-tab',
+    '/child-of-left',
+    '/right',
+    '/left'
+  ])
+  expect((await space()).today.map((tab) => tab.id).slice(2)).toEqual([rightId, leftId])
 })
 
 test('a pinned tab remembers its address, and closing it goes back there', async () => {
@@ -187,9 +248,10 @@ test('Whole Page captures the full length of a page, past what is on screen', as
       const png = await copied.getType('image/png')
       return nativeImage.createFromBuffer(Buffer.from(await png.arrayBuffer())).getSize()
     })
+  let copied: { width: number; height: number } | undefined
   // macOS can hand back the pasteboard without the picture right after the write.
-  await expect.poll(copiedSize, 'the picture is on the clipboard').toBeDefined()
-  const image = (await copiedSize())!
+  await expect.poll(async () => (copied = await copiedSize()), 'the picture is on the clipboard').toBeDefined()
+  const image = copied!
   const tab = await app.evaluate(() => {
     const active = (globalThis as any).arcBrowser.activeTab()
     return { view: active.view.getBounds(), attached: active.wc.debugger.isAttached() }
@@ -242,6 +304,20 @@ test('a page that can’t be reached says so where the page would be, and Try Ag
   await expect(problem).toHaveCount(0)
 })
 
+test('a site whose certificate can’t be checked says it isn’t safe, and Open Anyway shows the page, marked not secure', async () => {
+  await openTab(`${selfSignedSite}/nas`)
+  const problem = (await sidebar()).getByRole('alert')
+  await expect(problem.getByRole('heading')).toHaveText('127.0.0.1 isn’t safe to open')
+  const addressField = (await sidebar()).getByTitle(`Not secure: ${selfSignedSite}/nas`)
+  await expect(addressField).toBeVisible()
+
+  await problem.getByRole('button', { name: 'Open Anyway' }).click()
+
+  await expect((await pageWithUrl('/nas')).locator('h1')).toHaveText('nas')
+  await expect(problem).toHaveCount(0)
+  await expect(addressField).toBeVisible()
+})
+
 test('a site that can’t be found says so, and going to a page that works shows that page', async () => {
   await openTab('http://nowhere.test/')
   const problem = (await sidebar()).getByRole('alert')
@@ -276,6 +352,204 @@ test('a tab whose address can’t be an address says the site can’t be found',
   await app.evaluate(() => void (globalThis as any).arcBrowser.tabs.newTab('https://['))
 
   await expect((await sidebar()).getByRole('alert').getByRole('heading')).toHaveText('Can’t find the site')
+})
+
+test('under memory pressure the background tab used longest ago sleeps first, even when it is pinned', async () => {
+  const oldestPinned = await openTab('/oldest-pinned')
+  await dispatch({ type: 'togglePin', id: oldestPinned })
+  const middleToday = await openTab('/middle-today')
+  const recentToday = await openTab('/recent-today')
+  await openTab('/front')
+
+  const slept = await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    const start = Date.now()
+    browser.tabs.unloadHiddenTabs({ now: start, underPressure: true, maxHidden: 2 })
+    return browser.tabs.unloadHiddenTabs({ now: start + 15 * 60_000, underPressure: true, maxHidden: 2 })
+  })
+  expect(slept).toEqual([oldestPinned])
+  expect(await app.evaluate((_electron, ids) => ids.map((id: string) => (globalThis as any).arcBrowser.live.has(id)), [oldestPinned, middleToday, recentToday])).toEqual([false, true, true])
+})
+
+test('under memory pressure, a tab recently focused in split view stays loaded while an older hidden tab sleeps', async () => {
+  const leftId = await openTab('/split-left')
+  await dispatch({ type: 'open', url: `${base}/split-right`, where: 'split' })
+  await expect.poll(async () => (await state()).layout.views.length).toBe(2)
+  const rightId = (await space()).activeItemId!
+  const olderHiddenId = await openTab('/older-hidden')
+
+  await dispatch({ type: 'activate', id: rightId })
+  await expect.poll(async () => (await state()).layout.views.length).toBe(2)
+  const olderLastActive = (await space()).today.find((item) => item.id === olderHiddenId)!.lastActive
+  await expect.poll(() => app.evaluate(() => Date.now())).toBeGreaterThan(olderLastActive)
+
+  await app.evaluate((_electron, id) => (globalThis as any).arcBrowser.live.get(id).wc.focus(), leftId)
+  await expect.poll(async () => (await space()).activeItemId).toBe(leftId)
+  await app.evaluate((_electron, id) => (globalThis as any).arcBrowser.live.get(id).wc.focus(), rightId)
+  await expect.poll(async () => (await space()).activeItemId).toBe(rightId)
+
+  await dispatch({ type: 'unsplit' })
+  await expect.poll(async () => (await state()).layout.views.length).toBe(1)
+
+  const slept = await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    const start = Date.now()
+    browser.tabs.unloadHiddenTabs({ now: start, underPressure: true, maxHidden: 1 })
+    return browser.tabs.unloadHiddenTabs({ now: start + 15 * 60_000, underPressure: true, maxHidden: 1 })
+  })
+  expect(slept).toEqual([olderHiddenId])
+  expect(await app.evaluate((_electron, id) => (globalThis as any).arcBrowser.live.has(id), leftId)).toBe(true)
+})
+
+test('a hidden tab with an active microphone grant stays loaded under memory pressure until the grant expires', async () => {
+  await restart({}, ['--use-fake-device-for-media-stream'])
+
+  const callTab = await openTab('/call-page')
+  await app.evaluate((_electron, origin) => {
+    const browser = (globalThis as any).arcBrowser
+    browser.profiles.decisions(browser.space.profileId).set(origin, 'media:audio', 'allow')
+  }, base)
+  const granted = await (await pageWithUrl('/call-page')).evaluate(() =>
+    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => stream.getTracks().length > 0)
+  )
+  expect(granted).toBe(true)
+  await expect.poll(() => app.evaluate((_electron, tabId) => (globalThis as any).arcBrowser.profiles.hasActiveMediaGrant((globalThis as any).arcBrowser.live.get(tabId).wc.id), callTab)).toBe(true)
+
+  const idleTab = await openTab('/idle-page')
+  await openTab('/front')
+
+  const sleptUnderPressure = await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    const start = Date.now()
+    browser.tabs.unloadHiddenTabs({ now: start, underPressure: false })
+    return browser.tabs.unloadHiddenTabs({ now: start + 20 * 60_000, underPressure: true, maxHidden: 0 })
+  })
+  expect(sleptUnderPressure).toEqual([idleTab])
+  expect(await app.evaluate((_electron, tabId) => (globalThis as any).arcBrowser.live.has(tabId), callTab)).toBe(true)
+
+  const sleptAfterExpiry = await app.evaluate(() => (globalThis as any).arcBrowser.tabs.unloadHiddenTabs({ now: Date.now() + 65 * 60_000, underPressure: false }))
+  expect(sleptAfterExpiry).toEqual([callTab])
+})
+
+const sleepHiddenTabs = async () => {
+  const before = app.windows().length
+  const slept = await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    const start = Date.now()
+    browser.tabs.unloadHiddenTabs({ now: start, underPressure: false })
+    return browser.tabs.unloadHiddenTabs({ now: start + 3600_000, underPressure: false })
+  })
+  if (slept.length) await expect.poll(() => app.windows().length).toBeLessThanOrEqual(before - slept.length)
+  return slept
+}
+
+const visitsTo = (url: string) =>
+  app.evaluate((_electron, target) => {
+    const browser = (globalThis as any).arcBrowser
+    const row = browser.profiles
+      .history(browser.space.profileId)
+      .search(target)
+      .find((entry: { url: string }) => entry.url === target)
+    return row?.visitCount ?? 0
+  }, url)
+
+test('a tab put to sleep wakes with its back history, scroll position, and no duplicate history visit', async () => {
+  const sleeper = await openTab('/tall-first')
+  await (await pageWithUrl('/tall-first')).locator('#next').click()
+  const second = await pageWithUrl('/tall-next')
+  await expect(second.locator('h1')).toHaveText('tall-next')
+  const beforeScrollState = await app.evaluate((_electron, tabId) => {
+    const tab = (globalThis as any).arcBrowser.live.get(tabId)
+    const entries = tab.wc.navigationHistory.getAllEntries()
+    return entries[tab.wc.navigationHistory.getActiveIndex()]?.pageState ?? ''
+  }, sleeper)
+  await second.evaluate(() => window.scrollTo(0, 700))
+  await expect.poll(() => second.evaluate(() => window.scrollY)).toBe(700)
+
+  const visitsBefore = await visitsTo(`${base}/tall-next`)
+  expect(visitsBefore).toBe(1)
+
+  // Chromium commits scroll into NavigationEntry.pageState on an interval; wait until it commits before hiding.
+  await expect
+    .poll(() =>
+      app.evaluate(
+        (_electron, [tabId, prior]) => {
+          const tab = (globalThis as any).arcBrowser.live.get(tabId)
+          const entries = tab.wc.navigationHistory.getAllEntries()
+          const current = entries[tab.wc.navigationHistory.getActiveIndex()]?.pageState ?? ''
+          return current.length > 0 && current !== prior
+        },
+        [sleeper, beforeScrollState] as const
+      )
+    )
+    .toBe(true)
+
+  await openTab('/stay-awake')
+
+  expect(await sleepHiddenTabs()).toEqual([sleeper])
+  expect(await app.evaluate((_electron, tabId) => (globalThis as any).arcBrowser.live.has(tabId), sleeper)).toBe(false)
+
+  await dispatch({ type: 'activate', id: sleeper })
+  const woken = await pageWithUrl('/tall-next')
+  await expect(woken.locator('h1')).toHaveText('tall-next')
+  await expect.poll(() => woken.evaluate(() => window.scrollY)).toBe(700)
+  expect(await app.evaluate((_electron, tabId) => (globalThis as any).arcBrowser.live.get(tabId).wc.navigationHistory.canGoBack(), sleeper)).toBe(true)
+  expect(await visitsTo(`${base}/tall-next`)).toBe(visitsBefore)
+
+  await dispatch({ type: 'back' })
+  await expect((await pageWithUrl('/tall-first')).locator('h1')).toHaveText('tall-first')
+})
+
+test('a sleeping tab that redirects on wake records the new page in history', async () => {
+  const redirectingTab = await openTab('/redirect-on-wake')
+  await openTab('/front-wake')
+
+  expect(await sleepHiddenTabs()).toEqual([redirectingTab])
+
+  await dispatch({ type: 'activate', id: redirectingTab })
+  await expect((await pageWithUrl('/wake-redirected')).locator('h1')).toHaveText('wake-redirected')
+  await expect.poll(() => visitsTo(`${base}/wake-redirected`)).toBe(1)
+})
+
+test('a sleeping tab that briefly loses connection on wake retries and restores', async () => {
+  const flakyTab = await openTab('/down-on-wake')
+  await openTab('/front-wake')
+
+  expect(await sleepHiddenTabs()).toEqual([flakyTab])
+
+  await dispatch({ type: 'activate', id: flakyTab })
+  await expect((await pageWithUrl('/down-on-wake')).locator('h1')).toHaveText('down-on-wake')
+  await expect.poll(() => visitsTo(`${base}/down-on-wake`)).toBe(1)
+})
+
+test('a sleeping tab whose wake response is cut off after starting still reloads cleanly', async () => {
+  const cutTab = await openTab('/truncated-on-wake')
+  await openTab('/front-wake')
+
+  expect(await sleepHiddenTabs()).toEqual([cutTab])
+
+  await dispatch({ type: 'activate', id: cutTab })
+  await expect((await pageWithUrl('/truncated-on-wake')).locator('h1')).toHaveText('truncated-on-wake')
+  await expect((await sidebar()).getByRole('alert')).toHaveCount(0)
+  await expect.poll(() => visitsTo(`${base}/truncated-on-wake`)).toBe(1)
+})
+
+test('manual unload resets a sleeping pinned tab back to its saved address', async () => {
+  const pinned = await openTab('/pin-home')
+  await dispatch({ type: 'togglePin', id: pinned })
+  await (await pageWithUrl('/pin-home')).locator('#same').click()
+  await expect((await pageWithUrl('/next-pin-home')).locator('h1')).toHaveText('next-pin-home')
+  await expect.poll(async () => (await state()).live[pinned]?.loading).toBe(false)
+  await openTab('/front-pin')
+
+  expect(await sleepHiddenTabs()).toEqual([pinned])
+
+  await dispatch({ type: 'unload', id: pinned })
+  const pinnedNode = (await space()).pinned.find((node) => node.id === pinned)
+  expect(pinnedNode?.kind === 'tab' && pinnedNode.url).toBe(`${base}/pin-home`)
+
+  await dispatch({ type: 'activate', id: pinned })
+  await expect((await pageWithUrl('/pin-home')).locator('h1')).toHaveText('pin-home')
 })
 
 test('a tab’s favicon shows in the sidebar and stays there after a restart', async () => {
@@ -320,6 +594,16 @@ test('an incognito window leaves no favicons on disk', async () => {
     .poll(() => app.evaluate(() => (globalThis as any).incognitoTestBrowser.space.today[0]?.favicon ?? ''))
     .toMatch(/^data:image\/png;base64,/)
   expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([])
+})
+
+test('a page that fails to load leaves only its site in the log, in an incognito window too', async () => {
+  const log = () => readFileSync(join(userData, 'logs', 'main.log'), 'utf8')
+  // Chromium refuses port 1 at once, so the load fails without a server.
+  await dispatch({ type: 'open', url: 'http://127.0.0.1:1/account(b)?token=from-a-tab', where: 'tab' })
+  await app.evaluate((_electron, url) => (globalThis as any).arcBrowser.openIncognito(url), "http://127.0.0.1:1/it's-private?q=from-incognito")
+
+  await expect.poll(() => log().match(/Failed to load URL: http:\/\/127\.0\.0\.1:1 with/g)?.length ?? 0).toBe(2)
+  expect(log()).not.toMatch(/account|from-a-tab|private|from-incognito/)
 })
 
 test('with Library open, after the page takes the keyboard and the window is laid out again, typing goes to Library', async () => {
@@ -426,4 +710,533 @@ test('in dark mode, an unstyled page that is still loading already shows white',
   await expect.poll(async () => (await state()).live[id]?.title).toBe('Streaming')
   await expect.poll(pageColorAt(id)).toEqual([255, 255, 255])
   expect((await state()).live[id]?.loading).toBe(true)
+})
+
+const pressInPopup = (keyCode: string, modifiers: string[]) =>
+  app.evaluate(
+    ({ BrowserWindow }, [key, held]) => {
+      const main = (globalThis as any).arcBrowser.window.win
+      const win = BrowserWindow.getAllWindows().find((candidate) => candidate !== main)!
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: key, modifiers: held as any })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: key, modifiers: held as any })
+    },
+    [keyCode, modifiers] as const
+  )
+
+test('a sized popup window respects reload and close shortcuts, including custom ones', async () => {
+  await openTab('/popup-keys-opener')
+  const opener = await pageWithUrl('/popup-keys-opener')
+  await opener.evaluate(() => {
+    if (!window.open('/popup-keys-target', '_blank', 'width=420,height=520')) throw new Error('popup blocked')
+  })
+  await expect.poll(() => hits.filter((hit) => hit === '/popup-keys-target').length).toBe(1)
+  await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(2)
+
+  const mod = process.platform === 'darwin' ? 'meta' : 'control'
+  await pressInPopup('R', [mod])
+  await expect.poll(() => hits.filter((hit) => hit === '/popup-keys-target').length).toBe(2)
+
+  await pressInPopup('R', [mod, 'shift'])
+  await expect.poll(() => hits.filter((hit) => hit === '/popup-keys-target').length).toBe(3)
+
+  const customReload = process.platform === 'darwin' ? 'Cmd+Shift+U' : 'Ctrl+Shift+U'
+  await dispatch({ type: 'settings', patch: { shortcuts: { reload: [customReload] } } })
+  await pressInPopup('U', [mod, 'shift'])
+  await expect.poll(() => hits.filter((hit) => hit === '/popup-keys-target').length).toBe(4)
+
+  await pressInPopup('T', [mod])
+  await pressInPopup('W', [mod])
+  await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1)
+  expect(await overlayKind()).toBe('none')
+})
+
+test('a popup window whose page fails to load says so in its title and recovers on reload', async () => {
+  await openTab('/popup-fail-opener')
+  const opener = await pageWithUrl('/popup-fail-opener')
+  const target = `${otherSite()}/down-once`
+  await opener.evaluate((url) => {
+    if (!window.open(url, '_blank', 'width=420,height=520')) throw new Error('popup blocked')
+  }, target)
+  const popupTitleNow = () =>
+    app.evaluate(({ BrowserWindow }) => {
+      const main = (globalThis as any).arcBrowser.window.win
+      return BrowserWindow.getAllWindows().find((win) => win !== main)?.getTitle()
+    })
+  await expect.poll(popupTitleNow).toBe('Couldn’t load – localhost')
+
+  const mod = process.platform === 'darwin' ? 'meta' : 'control'
+  await pressInPopup('R', [mod])
+  await expect.poll(() => hits.filter((hit) => hit === '/down-once').length).toBe(2)
+  await expect.poll(popupTitleNow).toBe(`Not Secure – ${new URL(target).host}`)
+})
+
+test('chained unrequested popups share the opener tab’s limit across nested popup windows', async () => {
+  await openTab('/popup-chain-opener')
+  const opener = await pageWithUrl('/popup-chain-opener')
+  await opener.evaluate(() => {
+    const button = document.createElement('button')
+    button.textContent = 'Open A'
+    button.addEventListener('click', () => {
+      window.open('/popup-chain-a', '_blank', 'width=420,height=520')
+    })
+    document.body.prepend(button)
+  })
+  await opener.getByRole('button', { name: 'Open A' }).click()
+  const popupA = await pageWithUrl('/popup-chain-a')
+
+  const openedB = await popupA.evaluate(() => Boolean(window.open('/popup-chain-b', '_blank', 'width=400,height=400')))
+  expect(openedB).toBe(true)
+  const popupB = await pageWithUrl('/popup-chain-b')
+
+  const openedC = await popupB.evaluate(() => Boolean(window.open('/popup-chain-c', '_blank', 'width=400,height=400')))
+  expect(openedC).toBe(false)
+  await expect((await toasts()).locator('.toasts .toast', { hasText: 'Blocked a pop-up' })).toBeVisible()
+  expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(3)
+  expect(hits.filter((hit) => hit === '/popup-chain-c')).toHaveLength(0)
+})
+
+test('a blocked popup toast coalesces per tab and its Open button opens the page in the opener’s profile', async () => {
+  await dispatch({ type: 'createSpace', name: 'Work', emoji: '🧪', color: '#3fa7d6', profileId: 'new' })
+  const workSpace = await space()
+  const openerId = await openTab('/popup-block-opener')
+  const opener = await pageWithUrl('/popup-block-opener')
+  const secondHost = otherSite()
+
+  await opener.evaluate(() => {
+    window.open('/popup-allowed-first', '_blank', 'width=400,height=400')
+    window.open('/popup-blocked-first', '_blank', 'width=400,height=400')
+  })
+
+  const toastPage = await toasts()
+  const cards = toastPage.locator('.toasts .toast')
+  await expect(cards).toHaveCount(1)
+  await expect(cards.first()).toContainText('Blocked a pop-up')
+  await expect(cards.first()).toContainText('127.0.0.1')
+  const openButton = cards.first().getByRole('button', { name: 'Open' })
+  await expect(openButton).toBeVisible()
+
+  // Holding mouse down while another blocked popup replaces the toast must not release-click the new URL.
+  const box = (await openButton.boundingBox())!
+  await toastPage.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await toastPage.mouse.down()
+  await opener.evaluate((other) => {
+    window.open(`${other}/popup-blocked-latest`, '_blank', 'width=400,height=400')
+  }, secondHost)
+  await expect(cards).toHaveCount(1)
+  await expect(cards.first()).toContainText('localhost')
+  await toastPage.mouse.up()
+
+  expect(await activeTabId()).toBe(openerId)
+  expect(hits.filter((hit) => hit === '/popup-blocked-first')).toHaveLength(0)
+  expect(hits.filter((hit) => hit === '/popup-blocked-latest')).toHaveLength(0)
+  await expect(openButton).toBeVisible()
+
+  // A click arriving from an earlier, superseded toast must neither open the newer URL nor drop it.
+  await app.evaluate((_electron, id) => {
+    const browser = (globalThis as any).arcBrowser
+    const current = browser.blockedPopups.get(id)
+    browser.toastPressed({ kind: 'openPopup', tabId: id, id: current.id - 1 })
+  }, openerId)
+  expect(await activeTabId()).toBe(openerId)
+  expect(hits.filter((hit) => hit === '/popup-blocked-latest')).toHaveLength(0)
+
+  await openButton.click()
+  await expect.poll(activeTabId).not.toBe(openerId)
+  const openedId = await activeTabId()
+  await expect.poll(async () => (await state()).live[openedId]?.url).toBe(`${secondHost}/popup-blocked-latest`)
+  const openedProfileId = await app.evaluate((_electron, id) => (globalThis as any).arcBrowser.live.get(id)?.profileId as string | undefined, openedId)
+  expect(openedProfileId).toBe(workSpace.profileId)
+  expect((await space()).id).toBe(workSpace.id)
+})
+
+test('a blocked non-web popup shows no Open button, even after replacing a web popup toast', async () => {
+  await openTab('/popup-nonweb-opener')
+  const opener = await pageWithUrl('/popup-nonweb-opener')
+  await opener.evaluate(() => {
+    window.open('/popup-nonweb-first', '_blank', 'width=400,height=400')
+    window.open('/popup-nonweb-web-blocked', '_blank', 'width=400,height=400')
+  })
+
+  const cards = (await toasts()).locator('.toasts .toast')
+  await expect(cards).toHaveCount(1)
+  await expect(cards.first().getByRole('button', { name: 'Open' })).toBeVisible()
+
+  await opener.evaluate(() => {
+    window.open('data:text/html,<p>nope</p>', '_blank')
+  })
+
+  await expect(cards).toHaveCount(1)
+  await expect(cards.first()).toContainText('Blocked a pop-up')
+  await expect(cards.first().getByRole('button', { name: 'Open' })).toHaveCount(0)
+})
+
+test('a blocked popup Open button does nothing after the opener navigates to another site', async () => {
+  const openerId = await openTab('/popup-stale-opener')
+  const opener = await pageWithUrl('/popup-stale-opener')
+  const secondHost = otherSite()
+  await opener.evaluate(() => {
+    window.open('/popup-stale-allowed', '_blank', 'width=400,height=400')
+    window.open('/popup-stale-blocked', '_blank', 'width=400,height=400')
+  })
+
+  const cards = (await toasts()).locator('.toasts .toast')
+  const openButton = cards.first().getByRole('button', { name: 'Open' })
+  await expect(openButton).toBeVisible()
+  await cards.first().hover()
+
+  await opener.evaluate((other) => {
+    location.href = `${other}/moved-elsewhere`
+  }, secondHost)
+  await expect.poll(async () => (await state()).live[openerId]?.url).toBe(`${secondHost}/moved-elsewhere`)
+
+  const tabsBefore = (await space()).today.length
+  await openButton.click()
+  await expect(cards).toHaveCount(0)
+
+  const moved = await pageWithUrl('/moved-elsewhere')
+  await moved.evaluate(() => {
+    window.open('/popup-fresh-blocked', '_blank', 'width=400,height=400')
+  })
+  await expect(cards.first()).toContainText('localhost')
+  await expect(cards.first().getByRole('button', { name: 'Open' })).toBeVisible()
+  await cards.first().getByRole('button', { name: 'Open' }).click()
+
+  await expect.poll(activeTabId).not.toBe(openerId)
+  const openedId = await activeTabId()
+  await expect.poll(async () => (await state()).live[openedId]?.url).toBe(`${secondHost}/popup-fresh-blocked`)
+  expect((await space()).today.length).toBe(tabsBefore + 1)
+  expect(hits.filter((hit) => hit === '/popup-stale-blocked')).toHaveLength(0)
+})
+
+test('a popup left open after its opener moves to another site cannot block or toast over the new site', async () => {
+  const openerId = await openTab('/popup-moved-opener')
+  const opener = await pageWithUrl('/popup-moved-opener')
+  await opener.evaluate(() => {
+    const button = document.createElement('button')
+    button.textContent = 'Open popup'
+    button.addEventListener('click', () => {
+      window.open('/popup-moved-child-a', '_blank', 'width=420,height=520')
+    })
+    document.body.prepend(button)
+  })
+  await opener.getByRole('button', { name: 'Open popup' }).click()
+  const popupA = await pageWithUrl('/popup-moved-child-a')
+
+  const secondHost = otherSite()
+  await opener.evaluate((other) => {
+    location.href = `${other}/popup-moved-next-site`
+  }, secondHost)
+  await expect.poll(async () => (await state()).live[openerId]?.url).toBe(`${secondHost}/popup-moved-next-site`)
+
+  const openedB = await popupA.evaluate(() => Boolean(window.open('/popup-moved-child-b', '_blank', 'width=400,height=400')))
+  expect(openedB).toBe(true)
+  const popupB = await pageWithUrl('/popup-moved-child-b')
+  const openedC = await popupB.evaluate(() => Boolean(window.open('/popup-moved-child-c', '_blank', 'width=400,height=400')))
+  expect(openedC).toBe(false)
+
+  // Expire the click from the old site so the new site relies strictly on its own unrequested-popup quota.
+  const stillActivated = await app.evaluate((_electron, id) => {
+    const tab = (globalThis as any).arcBrowser.live.get(id)
+    tab.lastActivation = 0
+    return tab.userActivated as boolean
+  }, openerId)
+  expect(stillActivated).toBe(false)
+
+  const nextSite = await pageWithUrl('/popup-moved-next-site')
+  const openedFromNextSite = await nextSite.evaluate(() => Boolean(window.open('/popup-moved-next-allowed', '_blank', 'width=400,height=400')))
+  expect(openedFromNextSite).toBe(true)
+  await pageWithUrl('/popup-moved-next-allowed')
+
+  expect(await app.evaluate(() => (globalThis as any).arcBrowser.blockedPopups.size)).toBe(0)
+  await nextSite.evaluate(() => {
+    window.open('/popup-moved-next-blocked', '_blank', 'width=400,height=400')
+  })
+  const cards = (await toasts()).locator('.toasts .toast')
+  await expect(cards).toHaveCount(1)
+  await expect(cards.first()).toContainText('Blocked a pop-up from localhost')
+  expect(hits.filter((hit) => hit === '/popup-moved-child-c')).toHaveLength(0)
+})
+
+const wireExternalLinkTestDouble = (answer: { response: number; checkboxChecked: boolean }) =>
+  app.evaluate(({ dialog, shell }, reply) => {
+    const browser = (globalThis as any).arcBrowser
+    const profileSession = browser.profiles.get(browser.space.profileId).session
+    profileSession.protocol.handle('https', (request: Request) => {
+      const parsed = new URL(request.url)
+      if (parsed.hostname === 'other.example') {
+        return new Response(
+          `<!doctype html><title>Frame</title>
+          <button type="button" onclick="window.open('zoommtg://other.example/from-iframe-open')">Open from frame</button>
+          <a href="zoommtg://other.example/from-iframe-top" target="_top">Top from frame</a>`,
+          { headers: { 'content-type': 'text/html' } }
+        )
+      }
+      if (parsed.hostname === 'accounts.example') {
+        return new Response(
+          `<!doctype html><title>OAuth</title>
+          <a href="com.googleusercontent.apps.1234567890-abcdef:/oauth2redirect">Return to app</a>`,
+          { headers: { 'content-type': 'text/html' } }
+        )
+      }
+      if (parsed.pathname === '/with-frame') {
+        return new Response(
+          `<!doctype html><title>Zoom With Frame</title>
+          <button type="button" onclick="window.open('zoommtg://zoom.example/from-main-open')">Open popup link</button>
+          <iframe src="https://other.example/frame" width="400" height="200"></iframe>`,
+          { headers: { 'content-type': 'text/html' } }
+        )
+      }
+      if (parsed.pathname === '/meeting-auto') {
+        return new Response(
+          `<!doctype html><title>Zoom Auto</title>
+          <button type="button" onclick="location.href='zoommtg://zoom.example/join'">Join</button>
+          <script>location.href = 'zoommtg://zoom.example/auto-on-load'</script>`,
+          { headers: { 'content-type': 'text/html' } }
+        )
+      }
+      return new Response(
+        `<!doctype html><title>Zoom</title>
+        <button type="button" onclick="location.href='zoommtg://zoom.example/join'">Join</button>
+        <button type="button" onclick="location.href='zoommtg://zoom.example/click-first'; setTimeout(() => { location.href='zoommtg://zoom.example/click-second' }, 0)">Double</button>`,
+        { headers: { 'content-type': 'text/html' } }
+      )
+    })
+    const log = { dialogs: [] as { checkboxLabel?: string }[], opened: [] as string[] }
+    ;(globalThis as any).__externalLog = log
+    dialog.showMessageBox = (async (...args: any[]) => {
+      const options = args.length > 1 ? args[1] : args[0]
+      log.dialogs.push({ checkboxLabel: options?.checkboxLabel })
+      return reply
+    }) as typeof dialog.showMessageBox
+    shell.openExternal = (async (targetUrl: string) => {
+      log.opened.push(targetUrl)
+    }) as typeof shell.openExternal
+  }, answer)
+
+const controlRect = async (page: Awaited<ReturnType<typeof pageWithUrl>>, label: string) =>
+  page.evaluate((name) => {
+    const element = Array.from(document.querySelectorAll('button, a')).find((node) => node.textContent?.trim() === name)
+    if (!element) throw new Error(`missing control ${name}`)
+    const rect = element.getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+  }, label)
+
+const clickControl = async (page: Awaited<ReturnType<typeof pageWithUrl>>, label: string) => {
+  // Playwright's locator actions on the main frame wait for scheduled navigations, which never clear after will-navigate cancels a custom scheme.
+  const point = await controlRect(page, label)
+  await page.mouse.click(point.x, point.y)
+}
+
+// On macOS Playwright's mouse click lands on the page around a frame from another site, never in the frame.
+const clickInFrame = (control: Locator) => control.evaluate((element) => (element as HTMLElement).click())
+
+const focusControl = async (page: Awaited<ReturnType<typeof pageWithUrl>>, label: string) => {
+  await page.evaluate((name) => {
+    const element = Array.from(document.querySelectorAll('button, a')).find((node) => node.textContent?.trim() === name) as HTMLElement | undefined
+    if (!element) throw new Error(`missing control ${name}`)
+    element.focus()
+  }, label)
+}
+
+test('always allowing an external app link from an HTTPS site persists across restart, allows one auto-launch per tab, requires fresh gestures after, and can be blocked or forgotten in Settings', async () => {
+  await wireExternalLinkTestDouble({ response: 0, checkboxChecked: true })
+  await dispatch({ type: 'open', url: 'https://zoom.example/meeting', where: 'tab' })
+  const zoomPage = await pageWithUrl('https://zoom.example/meeting')
+  await expect(zoomPage.getByRole('button', { name: 'Join' })).toBeVisible()
+
+  await clickControl(zoomPage, 'Join')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [{ checkboxLabel: 'Always allow zoom.example to open zoommtg: links' }],
+    opened: ['zoommtg://zoom.example/join']
+  })
+
+  await clickControl(zoomPage, 'Double')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/join',
+    'zoommtg://zoom.example/click-first'
+  ])
+  await zoomPage.evaluate(() => {
+    location.href = 'zoommtg://zoom.example/auto-blocked'
+  })
+  await zoomPage.evaluate(() => {
+    location.href = 'mailto:sentinel@zoom.example'
+  })
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.dialogs.length)).toBe(2)
+  expect(await app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/join',
+    'zoommtg://zoom.example/click-first',
+    'mailto:sentinel@zoom.example'
+  ])
+
+  await focusControl(zoomPage, 'Join')
+  await zoomPage.keyboard.press('Enter')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/join',
+    'zoommtg://zoom.example/click-first',
+    'mailto:sentinel@zoom.example',
+    'zoommtg://zoom.example/join'
+  ])
+
+  await zoomPage.keyboard.press(' ')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/join',
+    'zoommtg://zoom.example/click-first',
+    'mailto:sentinel@zoom.example',
+    'zoommtg://zoom.example/join',
+    'zoommtg://zoom.example/join'
+  ])
+
+  await openTab('/before-restart')
+  await restart()
+  await wireExternalLinkTestDouble({ response: 0, checkboxChecked: false })
+  await dispatch({ type: 'open', url: 'https://zoom.example/meeting-auto', where: 'tab' })
+  const autoZoom = await pageWithUrl('https://zoom.example/meeting-auto')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [],
+    opened: ['zoommtg://zoom.example/auto-on-load']
+  })
+
+  // A second gesture-free launch in the same tab is ignored until the user acts again.
+  await autoZoom.evaluate(() => {
+    location.href = 'zoommtg://zoom.example/auto-second'
+  })
+  await autoZoom.evaluate(() => {
+    location.href = 'mailto:sentinel-after-auto@zoom.example'
+  })
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/auto-on-load',
+    'mailto:sentinel-after-auto@zoom.example'
+  ])
+  expect(await app.evaluate(() => (globalThis as any).__externalLog.dialogs)).toEqual([])
+
+  await clickControl(autoZoom, 'Join')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/auto-on-load',
+    'mailto:sentinel-after-auto@zoom.example',
+    'zoommtg://zoom.example/join'
+  ])
+
+  await dispatch({ type: 'overlay', mode: { kind: 'settings', section: 'sites' } })
+  const settings = await overlay()
+  const zoomRow = settings.locator('.set-row', { hasText: 'Links to Zoom' })
+  await expect(zoomRow).toContainText('zoom.example')
+  await zoomRow.getByRole('combobox').selectOption('block')
+
+  await dispatch({ type: 'overlay', mode: { kind: 'none' } })
+  await clickControl(autoZoom, 'Join')
+  await autoZoom.evaluate(() => {
+    location.href = 'mailto:after-block@zoom.example'
+  })
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/auto-on-load',
+    'mailto:sentinel-after-auto@zoom.example',
+    'zoommtg://zoom.example/join',
+    'mailto:after-block@zoom.example'
+  ])
+
+  await dispatch({ type: 'overlay', mode: { kind: 'settings', section: 'sites' } })
+  const settingsAgain = await overlay()
+  await settingsAgain.locator('.set-row', { hasText: 'Links to Zoom' }).getByRole('button', { name: 'Forget' }).click()
+  await expect(settingsAgain.locator('.set-row', { hasText: 'Links to Zoom' })).toHaveCount(0)
+
+  await dispatch({ type: 'overlay', mode: { kind: 'none' } })
+  await clickControl(autoZoom, 'Join')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.dialogs.length)).toBe(1)
+  expect(await app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual([
+    'zoommtg://zoom.example/auto-on-load',
+    'mailto:sentinel-after-auto@zoom.example',
+    'zoommtg://zoom.example/join',
+    'mailto:after-block@zoom.example',
+    'zoommtg://zoom.example/join'
+  ])
+})
+
+test('a third-party frame and popup links fall back to a one-time dialog instead of inheriting saved Always allow', async () => {
+  await wireExternalLinkTestDouble({ response: 0, checkboxChecked: false })
+  await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    browser.profiles.setSitePermission(browser.space.profileId, 'https://zoom.example', 'external:zoommtg', 'allow')
+  })
+
+  await dispatch({ type: 'open', url: 'https://zoom.example/with-frame', where: 'tab' })
+  const hostPage = await pageWithUrl('https://zoom.example/with-frame')
+  const frame = hostPage.frameLocator('iframe')
+  await expect(frame.getByRole('button', { name: 'Open from frame' })).toBeVisible()
+
+  await clickInFrame(frame.getByRole('button', { name: 'Open from frame' }))
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [{ checkboxLabel: undefined }],
+    opened: ['zoommtg://other.example/from-iframe-open']
+  })
+
+  await clickInFrame(frame.getByRole('link', { name: 'Top from frame' }))
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [{ checkboxLabel: undefined }, { checkboxLabel: undefined }],
+    opened: ['zoommtg://other.example/from-iframe-open', 'zoommtg://other.example/from-iframe-top']
+  })
+
+  await hostPage.getByRole('button', { name: 'Open popup link' }).click()
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [{ checkboxLabel: undefined }, { checkboxLabel: undefined }, { checkboxLabel: undefined }],
+    opened: [
+      'zoommtg://other.example/from-iframe-open',
+      'zoommtg://other.example/from-iframe-top',
+      'zoommtg://zoom.example/from-main-open'
+    ]
+  })
+})
+
+test('long reverse-DNS schemes still get a one-time dialog, plain HTTP cannot save Always allow, and blocked schemes are always refused', async () => {
+  await wireExternalLinkTestDouble({ response: 0, checkboxChecked: true })
+
+  await dispatch({ type: 'open', url: 'https://accounts.example/oauth', where: 'tab' })
+  const oauthPage = await pageWithUrl('https://accounts.example/oauth')
+  await expect(oauthPage.getByRole('link', { name: 'Return to app' })).toBeVisible()
+  await clickControl(oauthPage, 'Return to app')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [{ checkboxLabel: undefined }],
+    opened: ['com.googleusercontent.apps.1234567890-abcdef:/oauth2redirect']
+  })
+
+  await app.evaluate(() => {
+    ;(globalThis as any).__externalLog.dialogs.length = 0
+    ;(globalThis as any).__externalLog.opened.length = 0
+  })
+
+  await openTab('/plain-http')
+  const httpPage = await pageWithUrl('/plain-http')
+  await httpPage.evaluate(() => {
+    location.href = 'zoommtg://zoom.example/from-http'
+  })
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog)).toEqual({
+    dialogs: [{ checkboxLabel: undefined }],
+    opened: ['zoommtg://zoom.example/from-http']
+  })
+
+  const rejected = await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    const profileId = browser.space.profileId
+    return [
+      browser.profiles.setSitePermission(profileId, 'http://zoom.example', 'external:zoommtg', 'allow'),
+      browser.profiles.setSitePermission(profileId, 'https://zoom.example', 'external:ms-msdt', 'allow'),
+      browser.profiles.setSitePermission(profileId, 'https://accounts.example', 'external:com.googleusercontent.apps.1234567890-abcdef', 'allow')
+    ]
+  })
+  expect(rejected).toEqual([false, false, false])
+
+  await app.evaluate(() => {
+    const browser = (globalThis as any).arcBrowser
+    browser.profiles.decisions(browser.space.profileId).set('https://zoom.example', 'external:ms-msdt', 'allow')
+    ;(globalThis as any).__externalLog.dialogs.length = 0
+    ;(globalThis as any).__externalLog.opened.length = 0
+  })
+  await dispatch({ type: 'open', url: 'https://zoom.example/meeting', where: 'tab' })
+  const zoomPage = await pageWithUrl('https://zoom.example/meeting')
+  await expect(zoomPage.getByRole('button', { name: 'Join' })).toBeVisible()
+  await zoomPage.evaluate(() => {
+    location.href = 'ms-msdt:/id%20PCWDiagnostic'
+  })
+  await clickControl(zoomPage, 'Join')
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__externalLog.opened)).toEqual(['zoommtg://zoom.example/join'])
+  expect(await app.evaluate(() => (globalThis as any).__externalLog.dialogs.length)).toBe(1)
 })

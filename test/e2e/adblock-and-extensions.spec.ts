@@ -1,7 +1,8 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  answerOpenDialogWith,
   answerQuestion,
   app,
   base,
@@ -232,6 +233,53 @@ test('an extension’s request rules block and redirect what a page loads', asyn
   expect(scripts.filter((script) => hits.includes(script))).toEqual(['/dnr-redirected.js', '/dnr-kept.js'])
 })
 
+test('a header rule preserves the identity of a new Google sign-in tab and its cross-site requests', async () => {
+  await openTab('/before-sign-in')
+  const rule = {
+    id: 1,
+    action: { type: 'modifyHeaders', requestHeaders: [{ header: 'X-Dnr-Test', operation: 'set', value: 'active' }] },
+    condition: { urlFilter: '||static.example^', resourceTypes: ['xmlhttprequest'] }
+  }
+  await installAndHear(
+    {
+      'manifest.json': {
+        manifest_version: 3,
+        name: 'request headers',
+        version: '1.0',
+        permissions: ['declarativeNetRequest'],
+        host_permissions: ['<all_urls>'],
+        background: { service_worker: 'bg.js' }
+      },
+      'bg.js': `chrome.declarativeNetRequest.updateDynamicRules({ addRules: [${JSON.stringify(rule)}] }).then(() => console.log('rule ready'))`
+    },
+    'rule ready'
+  )
+  await app.evaluate(() => {
+    const { session } = (globalThis as any).arcBrowser.activeTab().wc as Electron.WebContents
+    session.protocol.handle('https', () => new Response('Sign in'))
+  })
+  await openTab('https://accounts.google.com/signin')
+  const agent = await inActiveTab('navigator.userAgent')
+  expect(agent).toContain(' YARC ')
+  const [asset, main] = await app.evaluate(async () => {
+    const browser = (globalThis as any).arcBrowser
+    const wc: Electron.WebContents = browser.activeTab().wc
+    wc.session.protocol.unhandle('https')
+    const sent = (url: string) => new Promise<Record<string, string>>((resolve) => {
+      wc.session.webRequest.onSendHeaders({ urls: [url] }, (details) => resolve(details.requestHeaders))
+    })
+    const asset = sent('https://static.example/*')
+    await wc.executeJavaScript("fetch('https://static.example/asset', { mode: 'no-cors' }).catch(() => undefined)")
+    const headers = await asset
+    const main = sent('https://accounts.google.com/*')
+    browser.openExternalUrl('https://accounts.google.com/signin')
+    return [headers, await main]
+  })
+  expect(asset['X-Dnr-Test']).toBe('active')
+  expect(asset['User-Agent']).toBe(agent)
+  expect(main['User-Agent']).toBe(agent)
+})
+
 test('ad-block CSP and an extension’s response header rule work together, and each stops when turned off or removed', async () => {
   await expect.poll(adblockReady).toBe(true)
   const tabId = await openTab('/adblock-csp')
@@ -454,7 +502,7 @@ async function revealHiddenSidebar(side: 'left' | 'right'): Promise<Page> {
   return overlay()
 }
 
-test('an extension opened from the puzzle button’s list opens inside the window, with the sidebar on the left, on the right, and hidden on the right', async () => {
+test('an extension opened from the puzzle button’s list opens inside the window, with the sidebar on the left, on the right, and hidden on the right, where the list keeps the sidebar out', async () => {
   const id = await installExtension(popupExtension('popover open'))
   await openTab('/popover-open')
   const ui = await sidebar()
@@ -477,11 +525,18 @@ test('an extension opened from the puzzle button’s list opens inside the windo
   }
 
   if (process.platform !== 'darwin') return
+  await dispatch({ type: 'updateSpace', id: (await space()).id, background: '', appearance: 'dark' })
   const revealed = await revealHiddenSidebar('right')
   await puzzleButton(revealed).click()
   await expect.poll(overlayKind).toBe('extensions')
+  const stripWidth = await revealed.evaluate(() => window.innerWidth)
+  const strip = await app.evaluate(() => (globalThis as any).arcBrowser.window.overlay.getBounds())
+  expect(strip.x, 'the list opens over the sidebar, on the right').toBeGreaterThan(width / 2)
   const card = (await revealed.locator('.popover').boundingBox())!
-  expect(card.x, 'the list opens beside the hidden sidebar').toBeGreaterThan((await revealed.evaluate(() => window.innerWidth)) / 2)
+  expect(card.x >= 0 && card.x + card.width <= stripWidth, 'the list fits in the sidebar').toBe(true)
+  const floatingSidebar = (await revealed.locator('.sidebar.floating').boundingBox())!
+  expect(floatingSidebar.x + floatingSidebar.width, 'the sidebar stays out on the right under the list').toBeGreaterThan(stripWidth - 20)
+  expect(await revealed.evaluate(() => document.documentElement.dataset.appearance), 'the sidebar keeps its space’s dark look').toBe('dark')
   await openFromList(revealed)
 })
 
@@ -793,6 +848,42 @@ test('Remove in Settings uninstalls an extension once the question is confirmed,
   await expect(actionButton(ui, id)).toHaveCount(0)
 })
 
+test('Load unpacked in Settings loads a folder’s extension, Reload picks up its edits, it loads again after a restart, and Remove leaves the folder', async () => {
+  const folder = extensionDir({ 'manifest.json': { manifest_version: 3, name: 'my own extension', version: '1.0' } })
+  const openSettings = async () => {
+    await profileInFront()
+    await dispatch({ type: 'overlay', mode: { kind: 'settings', section: 'extensions' } })
+    return (await overlay()).locator('.set-ext', { hasText: 'my own extension' })
+  }
+  await dispatch({ type: 'overlay', mode: { kind: 'settings', section: 'extensions' } })
+  await answerOpenDialogWith(folder)
+  await (await overlay()).getByRole('button', { name: 'Load unpacked…' }).click()
+  await expect((await toasts()).locator('.toast', { hasText: 'Loaded my own extension' })).toBeVisible()
+  await expect((await openSettings()).locator('.set-tag')).toHaveText('Unpacked')
+
+  writeFileSync(join(folder, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'my own extension, edited', version: '1.1' }))
+  await (await openSettings()).getByRole('button', { name: 'Reload' }).click()
+  await expect((await toasts()).locator('.toast', { hasText: 'Reloaded my own extension, edited' })).toBeVisible()
+  await expect((await openSettings()).locator('.set-row-title')).toHaveText('my own extension, edited')
+
+  await restart()
+  const row = await openSettings()
+  await expect(row).toHaveCount(1)
+  await row.getByRole('button', { name: 'Remove' }).click()
+  await expect(await question()).toContainText('Its folder stays where it is.')
+  await answerQuestion('Remove')
+  await expect(row).toHaveCount(0)
+  expect(existsSync(join(folder, 'manifest.json'))).toBe(true)
+  const savedFolders = readFileSync(join(userData, 'Profiles', (await space()).profileId, 'unpacked-extensions.json'), 'utf8')
+  expect(JSON.parse(savedFolders)).toEqual([])
+})
+
+test('Load unpacked says why a folder without a manifest can’t be loaded', async () => {
+  await answerOpenDialogWith(extensionDir({ 'readme.txt': 'not an extension' }))
+  await dispatch({ type: 'loadUnpackedExtension', profileId: (await space()).profileId })
+  await expect((await toasts()).locator('.toast', { hasText: 'Couldn’t load it: the folder has no manifest.json' })).toBeVisible()
+})
+
 test('Options in Settings opens an extension’s options page in a tab, beside its whole name with the id in its tooltip, and an extension without one has no such button', async () => {
   const id = await installExtension({ 'manifest.json': { manifest_version: 3, name: 'configurable download manager', version: '1.0', options_ui: { page: 'options.html' } }, 'options.html': 'its options' })
   await installExtension({ 'manifest.json': { manifest_version: 3, name: 'plain', version: '1.0' } })
@@ -800,6 +891,7 @@ test('Options in Settings opens an extension’s options page in a tab, beside i
   const settings = await overlay()
   await expect(settings.locator('.set-ext', { hasText: 'plain' }).getByRole('button', { name: 'Remove' })).toBeVisible()
   await expect(settings.locator('.set-ext', { hasText: 'plain' }).getByRole('button', { name: 'Options' })).toHaveCount(0)
+  await expect(settings.locator('.set-ext', { hasText: 'plain' }).getByRole('button', { name: 'Reload' })).toHaveCount(0)
 
   const configurable = settings.locator('.set-ext', { hasText: 'configurable' })
   expect(await configurable.locator('.set-row-title').evaluate((title) => title.scrollWidth <= title.clientWidth)).toBe(true)
@@ -820,4 +912,102 @@ test('an Undo left from an earlier Turn Off Everywhere doesn’t undo a later on
 
   await dispatch({ type: 'adblockOn', turnedOff: 2 })
   await expect.poll(async () => (await state()).settings.adblock).toBe(true)
+})
+
+const MOCK_WEB_STORE_HTML = `<!doctype html>
+  <header>
+    <span id="brand">Chrome Web Store</span>
+    <div id="promo" aria-labelledby="promo-header">Switch to Chrome promo</div>
+    <div id="callout-wrap"><iframe name="callout" src="about:blank"></iframe></div>
+  </header>
+  <main>
+    <section>
+      <div id="switch-nag" jscontroller="o2G9me">
+        <div>Cambia a Chrome para instalar extensiones y temas</div>
+        <button id="install-chrome" jslog="276336; track:click"><span>Install Chrome</span></button>
+      </div>
+      <div id="real-warning" jscontroller="o2G9me">
+        <div>This item appears to be corrupted.</div>
+        <button id="repair-btn"><span>Learn how</span></button>
+      </div>
+      <section>
+        <h1>Claude</h1>
+        <button id="add-btn" jslog="177592"><span>Add to Chrome</span></button>
+      </section>
+    </section>
+  </main>`
+
+async function mockChromeWebStore(html = MOCK_WEB_STORE_HTML): Promise<string> {
+  return app.evaluate(({ app: electronApp }, pageHtml: string) => {
+    const browser = (globalThis as any).arcBrowser
+    const profileId = browser.store.state.spaces[0].profileId
+    const profileSession = browser.profiles.get(profileId).session
+    profileSession.protocol.handle('https', (request: Request) => {
+      const host = new URL(request.url).hostname
+      if (host === 'chromewebstore.google.com') {
+        return new Response(pageHtml, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+      }
+      if (host === 'search.example') {
+        return Response.redirect('https://chromewebstore-google-com.translate.goog/detail/claude/redir?_x_tr_sl=en&_x_tr_tl=es', 302)
+      }
+      return new Response('not mocked', { status: 404 })
+    })
+    return electronApp.getName()
+  }, html)
+}
+
+test('translated Chrome Web Store links unwrap to the direct store on open, click, new tab and redirect', async () => {
+  await mockChromeWebStore()
+
+  await openTab('https://chromewebstore-google-com.translate.goog/detail/claude/abc?_x_tr_sl=en&_x_tr_tl=es&hl=es')
+  await pageWithUrl('https://chromewebstore.google.com/detail/claude/abc?hl=es')
+
+  await openTab(`${base}/opener-blank`)
+  const openerBlank = await pageWithUrl(`${base}/opener-blank`)
+  await openerBlank.evaluate(() => {
+    const blank = document.createElement('a')
+    blank.target = '_blank'
+    blank.href = 'https://translate.google.com/translate?u=https%3A%2F%2Fchromewebstore.google.com%2Fdetail%2Fclaude%2Fxyz&hl=es'
+    blank.textContent = 'open translated store in new tab'
+    document.body.append(blank)
+  })
+  await openerBlank.getByRole('link', { name: 'open translated store in new tab' }).click()
+  await pageWithUrl('https://chromewebstore.google.com/detail/claude/xyz')
+
+  await openTab(`${base}/opener-same`)
+  const openerSame = await pageWithUrl(`${base}/opener-same`)
+  await openerSame.evaluate(() => {
+    const same = document.createElement('a')
+    same.href = 'https://chromewebstore-google-com.translate.goog/detail/claude/same?_x_tr_sl=en'
+    same.textContent = 'open translated store here'
+    document.body.append(same)
+  })
+  await openerSame.getByRole('link', { name: 'open translated store here' }).click()
+  await pageWithUrl('https://chromewebstore.google.com/detail/claude/same')
+
+  await openTab('https://search.example/go')
+  await pageWithUrl('https://chromewebstore.google.com/detail/claude/redir')
+})
+
+test('Chrome Web Store hides the Switch to Chrome nag without hiding general callouts or real warnings', async () => {
+  await mockChromeWebStore()
+
+  await openTab('https://chromewebstore.google.com/detail/claude/abc')
+  const storePage = await pageWithUrl('https://chromewebstore.google.com/detail/claude/abc')
+
+  await expect(storePage.getByText('Cambia a Chrome para instalar extensiones y temas')).toBeHidden()
+  await expect(storePage.getByText('Switch to Chrome promo')).toBeHidden()
+  await expect(storePage.locator('#callout-wrap')).toBeVisible()
+  await expect(storePage.getByText('This item appears to be corrupted.')).toBeVisible()
+})
+
+test('Chrome Web Store renames only the item action button and leaves Install Chrome and page branding alone', async () => {
+  const appName = await mockChromeWebStore()
+
+  await openTab('https://chromewebstore.google.com/detail/claude/abc')
+  const storePage = await pageWithUrl('https://chromewebstore.google.com/detail/claude/abc')
+
+  await expect(storePage.getByRole('button', { name: `Add to ${appName}` })).toBeVisible()
+  await expect(storePage.getByText('Chrome Web Store')).toBeVisible()
+  await expect(storePage.locator('#install-chrome')).toHaveText('Install Chrome')
 })

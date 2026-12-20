@@ -1,5 +1,6 @@
 import type { Point, Rectangle } from 'electron'
-import { FLOATING_SIDEBAR_INSET, SIDEBAR_GAP, SIDEBAR_PAD, TOP_BAR_HEIGHT, URL_FIELD_HEIGHT } from '../../shared/sidebar-geometry'
+import { AI_NOTICE } from '../../shared/ai-sites'
+import { FLOATING_SIDEBAR_INSET, SIDEBAR_GAP, SIDEBAR_PAD, TOP_BAR_HEIGHT, URL_FIELD_HEIGHT, titleBarStart } from '../../shared/sidebar-geometry'
 import type { OverlayMode, Rect, Settings } from '../../shared/types'
 import { PROMPT_WIDTH, type PromptAnchor } from '../core/prompt-view'
 import { PAD, TRAFFIC_LIGHTS, TRAFFIC_LIGHTS_WIDTH } from '../core/window'
@@ -10,7 +11,15 @@ export interface WindowFrame {
   peekArea: Rect
   settings: Pick<Settings, 'sidebarVisible' | 'sidebarWidth' | 'sidebarRight'>
   sidebarRevealed: boolean
+  /** The toolbar's strip, which holds the address. */
   captionHeight: number
+  /** Above the page: the toolbar's strip or the locked title bar. */
+  topBarHeight: number
+}
+
+function peekingSidebarStrip({ size, settings, topBarHeight }: WindowFrame): Rectangle {
+  const sidebarWidth = settings.sidebarWidth + PAD
+  return { x: settings.sidebarRight ? size.width - sidebarWidth : 0, y: topBarHeight, width: sidebarWidth, height: size.height - topBarHeight }
 }
 
 export function overlayRect(mode: OverlayMode, frame: WindowFrame, tabDrag: boolean): Rectangle | undefined {
@@ -21,14 +30,16 @@ export function overlayRect(mode: OverlayMode, frame: WindowFrame, tabDrag: bool
   switch (mode.kind) {
     case 'none':
       return undefined
-    case 'sidebar': {
-      const top = frame.captionHeight
-      if (tabDrag) return { x: 0, y: top, width, height: height - top }
-      const sidebarWidth = settings.sidebarWidth + PAD
-      return { x: settings.sidebarRight ? width - sidebarWidth : 0, y: top, width: sidebarWidth, height: height - top }
+    case 'sidebar':
+      return tabDrag ? { x: 0, y: frame.topBarHeight, width, height: height - frame.topBarHeight } : peekingSidebarStrip(frame)
+    case 'title-bar': {
+      const start = titleBarStart(settings, content)
+      return { x: start, y: 0, width: width - start, height: TOP_BAR_HEIGHT }
     }
     case 'extensions':
+      return mode.overSidebar ? peekingSidebarStrip(frame) : whole
     case 'adblock':
+    case 'ai-hints':
     case 'bends':
       return whole
     case 'bend-editor': {
@@ -46,6 +57,10 @@ export function overlayRect(mode: OverlayMode, frame: WindowFrame, tabDrag: bool
     case 'notice': {
       const cardWidth = Math.min(440, content.width - 24)
       return { x: centeredX(cardWidth), y: content.y + 16, width: cardWidth, height: 44 }
+    }
+    case 'ai-notice': {
+      const width = Math.min(720, content.width - 24)
+      return { x: centeredX(width), y: content.y, width, height: AI_NOTICE.height + (mode.explained ? AI_NOTICE.explanationRoom : AI_NOTICE.shadowRoom) }
     }
     case 'find': {
       const cardWidth = Math.min(380, content.width - 16)
@@ -77,7 +92,7 @@ export function promptAnchor(frame: WindowFrame, fullscreenPage: boolean): Promp
   if ((settings.sidebarVisible || sidebarRevealed) && !fullscreenPage) {
     const inset = sidebarRevealed ? FLOATING_SIDEBAR_INSET : 0
     const fieldRight = settings.sidebarRight ? frame.size.width - 10 : inset + settings.sidebarWidth - 6
-    const fieldBottom = inset + SIDEBAR_PAD + TOP_BAR_HEIGHT + SIDEBAR_GAP + URL_FIELD_HEIGHT
+    const fieldBottom = inset + (sidebarRevealed ? frame.topBarHeight : 0) + SIDEBAR_PAD + TOP_BAR_HEIGHT + SIDEBAR_GAP + URL_FIELD_HEIGHT
     return { arrow: true, x: fieldRight - 22, y: fieldBottom + 2 }
   }
   const x = settings.sidebarRight ? content.x + content.width - PROMPT_WIDTH - 12 : content.x + 12

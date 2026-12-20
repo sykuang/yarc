@@ -22,7 +22,9 @@ async function firstToast(text: string): Promise<Page> {
 }
 
 async function firstToastOnAStoppedClock(text: string): Promise<Page> {
+  // An installed clock still runs at the real pace, and a slow runner would let a toast run out between two steps.
   await app.context().clock.install({ time: new Date('2000-01-01T00:00:00') })
+  await app.context().clock.pauseAt(new Date('2000-01-01T00:00:01'))
   const page = await firstToast(text)
   expect(await page.evaluate(() => new Date().getFullYear()), 'the toasts run on the test’s clock').toBe(2000)
   return page
@@ -84,7 +86,7 @@ test('a long toast on a narrow page wraps to the page, and widens again with it'
   await app.evaluate(({ BrowserWindow }, bounds) => BrowserWindow.getAllWindows()[0].setBounds(bounds), wide)
   await toast(long)
   await expect.poll(async () => (await fitted()).width).toBeGreaterThan(narrow)
-  expect((await fitted()).stackInsideView).toBe(true)
+  await expect.poll(fitted).toMatchObject({ insidePage: true, stackInsideView: true })
 })
 
 test('a toast shows over a full-height panel, the find bar and Peek, and leaves them open', async () => {
@@ -146,6 +148,25 @@ test('closing one toast while the pointer is over another keeps that one', async
   await expect(cards(page)).toHaveText(['Keep me'])
   await app.context().clock.runFor(TOAST_MS * 2)
   await expect(cards(page)).toHaveText(['Keep me'])
+})
+
+test('replacing a keyed toast after time has passed resets its full duration without subtracting elapsed time', async () => {
+  const page = await firstToastOnAStoppedClock('Initial')
+  await cards(page).dispatchEvent('mousedown')
+  await expect(cards(page)).toHaveCount(0)
+
+  await app.evaluate(() => (globalThis as any).arcBrowser.toast('First pass', { key: 'clearToday', ms: 4500 }))
+  await expect(cards(page)).toHaveText(['First pass'])
+  await app.context().clock.runFor(3000)
+  await expect(cards(page)).toHaveText(['First pass'])
+
+  await app.evaluate(() => (globalThis as any).arcBrowser.toast('Today cleared', { key: 'clearToday' }))
+  await expect(cards(page)).toHaveText(['Today cleared'])
+  await app.context().clock.runFor(TOAST_MS - 100)
+  await expect(cards(page)).toHaveText(['Today cleared'])
+
+  await app.context().clock.runFor(200)
+  await expect(cards(page)).toHaveCount(0)
 })
 
 test('a toast during full screen leaves the full-screen warning showing', async () => {

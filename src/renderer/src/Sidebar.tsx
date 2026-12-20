@@ -3,10 +3,10 @@ import type { DropTarget } from '../../shared/actions'
 import type { EditRequest } from '../../shared/ipc'
 import { locationName, type HistorySyncStatus } from '../../shared/sync'
 import { SIDEBAR_WIDTH, type AppState, type ID, type FeatureBoard, type UpdateStatus } from '../../shared/types'
-import { activeSpace, arc, cx, dispatch, isMac, openMenu, withShortcut } from './api'
+import { activeSpace, arc, cx, dispatch, isMac, motionReduced, openMenu, showsToolbar, withShortcut } from './api'
 import { Icon } from './icons'
 import { MediaCards } from './media-cards'
-import { AddressField, NavButtons, SidebarToggle } from './toolbar'
+import { AddressField, MenuButton, NavButtons, SidebarToggle } from './toolbar'
 import { FavoriteTile, findTab, PinnedList, readDrag, SidebarList, type Ctx, type DropHint } from './sidebar-tree'
 
 const SWIPE_MIN_HORIZONTAL_RATIO = 1.5
@@ -26,7 +26,7 @@ export const Sidebar = memo(function Sidebar({ state, floating }: { state: AppSt
 
   useEffect(() => arc.onEdit(setEdit), [])
   useEffect(() => {
-    if (state.newTabOpen) newTabRow.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    if (state.newTabOpen) newTabRow.current?.scrollIntoView({ block: 'nearest', behavior: motionReduced() ? 'instant' : 'smooth' })
   }, [state.newTabOpen])
 
   const dragTab = dragId ? findTab(state, space, dragId) : undefined
@@ -80,9 +80,12 @@ export const Sidebar = memo(function Sidebar({ state, floating }: { state: AppSt
       }}
     >
       <ResizeHandle width={state.settings.sidebarWidth} right={right} />
-      {isMac ? <TopBar state={state} /> : null}
-
-      {isMac ? <AddressField state={state} /> : null}
+      {showsToolbar(state) ? null : (
+        <>
+          <TopBar state={state} />
+          <AddressField state={state} />
+        </>
+      )}
 
       {favorites.length > 0 ? (
         <div className="favorites" onDragOver={(event) => event.preventDefault()} onDrop={(event) => onDrop(event, { section: 'favorites', index: favorites.length })}>
@@ -136,8 +139,18 @@ export const Sidebar = memo(function Sidebar({ state, floating }: { state: AppSt
         <div className="divider">
           <hr />
           {space.today.length > 0 ? (
-            <button onClick={() => dispatch({ type: 'clearToday' })} title={withShortcut('Clear unpinned tabs', 'clearToday')}>
-              ↓ Clear
+            <button
+              className={cx(state.clearTodayArmed && 'armed')}
+              onKeyDown={(event) => {
+                if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+              }}
+              onClick={(event) => {
+                if (event.detail > 1) return
+                dispatch({ type: 'clearToday' })
+              }}
+              title={withShortcut(state.clearTodayArmed ? 'Clear remaining unpinned tabs' : 'Clear unpinned tabs not in use', 'clearToday')}
+            >
+              {state.clearTodayArmed ? '↓ Clear all' : '↓ Clear'}
             </button>
           ) : null}
         </div>
@@ -254,17 +267,23 @@ function ResizeHandle({ width, right }: { width: number; right: boolean }) {
 }
 
 function TopBar({ state }: { state: AppState }) {
+  const lead = (
+    <span className="topbar-lead">
+      {isMac ? null : <MenuButton />}
+      <SidebarToggle />
+    </span>
+  )
   return (
     <div className="topbar">
       {state.settings.sidebarRight ? (
         <>
           <NavButtons state={state} />
           <div className="spacer" />
-          <SidebarToggle />
+          {lead}
         </>
       ) : (
         <>
-          <SidebarToggle />
+          {lead}
           <div className="spacer" />
           <NavButtons state={state} />
         </>
